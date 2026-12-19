@@ -23,12 +23,18 @@ import contextlib
 import os
 import shutil
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
 BrowserPlatform = Literal["xhs", "douyin"]
+BrowserMode = Literal["auto", "headed", "headless"]
+
+_VALID_BROWSER_MODES: Final[frozenset[str]] = frozenset({"auto", "headed", "headless"})
+_ACTIVE_PROFILES: set[Path] = set()
+_ACTIVE_PROFILES_LOCK = threading.Lock()
 
 PLATFORM_LOGIN_URLS: Final[dict[BrowserPlatform, str]] = {
     "xhs": "https://www.xiaohongshu.com/explore",
@@ -38,10 +44,32 @@ PLATFORM_LOGIN_URLS: Final[dict[BrowserPlatform, str]] = {
 DEFAULT_VIEWPORT: Final[dict[str, int]] = {"width": 1120, "height": 760}
 DEFAULT_LOCALE: Final[str] = "zh-CN"
 DEFAULT_TIMEZONE: Final[str] = "Asia/Shanghai"
-DESKTOP_USER_AGENT: Final[str] = (
+
+_DESKTOP_UA_DARWIN: Final[str] = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_DESKTOP_UA_WIN32: Final[str] = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_DESKTOP_UA_LINUX: Final[str] = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def desktop_user_agent(platform_name: str | None = None) -> str:
+    """Return a clean desktop Chrome User-Agent matching the target OS platform."""
+    plat = (platform_name if platform_name is not None else sys.platform).strip().lower()
+    if plat == "darwin":
+        return _DESKTOP_UA_DARWIN
+    if plat in {"win32", "cygwin", "msys"} or plat.startswith("win"):
+        return _DESKTOP_UA_WIN32
+    return _DESKTOP_UA_LINUX
+
+
+DESKTOP_USER_AGENT: Final[str] = desktop_user_agent()
 
 #: Standard desktop browser init script preventing Playwright automation leaks.
 INIT_SCRIPT_CLEAN_DESKTOP: Final[str] = """
@@ -183,6 +211,7 @@ class EphemeralBrowserSession:
         platform: BrowserPlatform,
         profile_dir: Path,
         headless: bool | None = None,
+        browser_mode: str | None = None,
         viewport: dict[str, int] | None = None,
         x11_socket_dir: Path = Path("/tmp/.X11-unix"),
         x11_lock_dir: Path = Path("/tmp"),
@@ -191,6 +220,15 @@ class EphemeralBrowserSession:
         self.platform: BrowserPlatform = platform
         self.profile_dir: Path = profile_dir
         self._headless = headless
+        if browser_mode is not None:
+            normalized = browser_mode.strip().lower() or "auto"
+            if normalized not in _VALID_BROWSER_MODES:
+                raise ValueError(
+                    f"Unsupported browser_mode {browser_mode!r}; expected 'auto', 'headed', or 'headless'"
+                )
+            self._browser_mode: str | None = normalized
+        else:
+            self._browser_mode = None
         self._viewport = dict(viewport or DEFAULT_VIEWPORT)
         self._x11_socket_dir = x11_socket_dir
         self._x11_lock_dir = x11_lock_dir
@@ -200,6 +238,7 @@ class EphemeralBrowserSession:
         self._page: Any = None
         self._xvfb_proc: asyncio.subprocess.Process | None = None
         self._xvfb_display: str | None = None
+        self._acquired_profile: Path | None = None
         self._lock = asyncio.Lock()
         self._closed = False
         self._started = False
@@ -222,15 +261,34 @@ class EphemeralBrowserSession:
     def _find_xvfb_binary(self) -> str | None:
         return shutil.which("Xvfb")
 
+    def _effective_browser_mode(self) -> str:
+        raw = (
+            self._browser_mode
+            if self._browser_mode is not None
+            else os.environ.get("LET_DOT_WATCH_BROWSER_MODE", "auto")
+        )
+        mode = raw.strip().lower() or "auto"
+        if mode not in _VALID_BROWSER_MODES:
+            raise ValueError(
+                f"Unsupported browser_mode {raw!r}; expected 'auto', 'headed', or 'headless'"
+            )
+        return mode
+
     def _resolve_headless(self) -> bool:
         if self._headless is not None:
             return self._headless
-        if os.environ.get("DISPLAY"):
+        mode = self._effective_browser_mode()
+        if mode == "headed":
             return False
+        if mode == "headless":
+            return True
         if self._is_linux():
+            if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+                return False
             # Headed via on-demand Xvfb when available; headless only if Xvfb is absent
             return self._find_xvfb_binary() is None
-        return os.name != "posix"
+        # macOS (darwin) and Windows (win32) desktops launch headed in auto mode.
+        return False
 
     def build_launch_options(
         self,
@@ -239,23 +297,25 @@ class EphemeralBrowserSession:
         display: str | None = None,
     ) -> dict[str, Any]:
         """Build clean desktop Chromium launch kwargs for ``launch_persistent_context``."""
+        args = [
+            "--disable-blink-features=AutomationControlled",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--lang=zh-CN",
+            "--window-size=1280,800",
+        ]
+        if self._is_linux():
+            args.insert(1, "--disable-dev-shm-usage")
         options: dict[str, Any] = {
             "user_data_dir": str(self.profile_dir),
             "headless": headless,
             "viewport": dict(self._viewport),
-            "user_agent": DESKTOP_USER_AGENT,
+            "user_agent": desktop_user_agent(),
             "locale": DEFAULT_LOCALE,
             "timezone_id": DEFAULT_TIMEZONE,
             "color_scheme": "light",
             "ignore_default_args": ["--enable-automation"],
-            "args": [
-                "--disable-blink-features=AutomationControlled",
-                "--disable-dev-shm-usage",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--lang=zh-CN",
-                "--window-size=1280,800",
-            ],
+            "args": args,
         }
         if display is not None:
             options["env"] = {**os.environ, "DISPLAY": display}
@@ -335,10 +395,20 @@ class EphemeralBrowserSession:
             with contextlib.suppress(OSError):
                 os.chmod(self.profile_dir, 0o700)
 
+            resolved_profile = self.profile_dir.resolve()
+            with _ACTIVE_PROFILES_LOCK:
+                if resolved_profile in _ACTIVE_PROFILES:
+                    raise BrowserLoginError(
+                        "Another login browser session is already using this profile directory"
+                    )
+                _ACTIVE_PROFILES.add(resolved_profile)
+                self._acquired_profile = resolved_profile
+
             try:
                 display: str | None = os.environ.get("DISPLAY") or None
+                wayland_display: str | None = os.environ.get("WAYLAND_DISPLAY") or None
                 headless = self._resolve_headless()
-                if not headless and display is None and self._is_linux():
+                if not headless and display is None and wayland_display is None and self._is_linux():
                     xvfb_bin = self._find_xvfb_binary()
                     if xvfb_bin is not None:
                         display = await self._start_xvfb(xvfb_bin)
@@ -361,11 +431,15 @@ class EphemeralBrowserSession:
                 )
                 self._started = True
                 self._closed = False
-            except Exception as exc:
+            except BaseException as exc:
                 await self._close_unlocked()
-                raise BrowserLoginError(
-                    f"Failed to launch Chromium for {self.platform}: {exc}"
-                ) from exc
+                if isinstance(exc, BrowserLoginError):
+                    raise
+                if isinstance(exc, Exception):
+                    raise BrowserLoginError(
+                        f"Failed to launch Chromium for {self.platform}: {exc}"
+                    ) from exc
+                raise
 
     async def screenshot_jpeg(self, *, quality: int = 70) -> bytes:
         """Capture live JPEG screenshot of the interactive login page."""
@@ -494,6 +568,10 @@ class EphemeralBrowserSession:
                 await self._playwright.stop()
             self._playwright = None
         await self._stop_xvfb()
+        if self._acquired_profile is not None:
+            with _ACTIVE_PROFILES_LOCK:
+                _ACTIVE_PROFILES.discard(self._acquired_profile)
+            self._acquired_profile = None
         # IMPORTANT: self.profile_dir is NEVER deleted — device profile stays persisted!
 
     async def close(self) -> None:
@@ -511,10 +589,12 @@ __all__ = [
     "PLATFORM_LOGIN_URLS",
     "BrowserInputEvent",
     "BrowserLoginError",
+    "BrowserMode",
     "BrowserPlatform",
     "EphemeralBrowserSession",
     "PlaywrightNotInstalledError",
     "cookies_indicate_logged_in",
+    "desktop_user_agent",
     "find_free_xvfb_display",
     "profile_dir_for",
 ]

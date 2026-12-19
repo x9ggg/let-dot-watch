@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import stat
 from pathlib import Path
 from typing import Any
@@ -1154,7 +1155,11 @@ async def test_auth_manager_router_ip_guard_idle_reap_and_profile_preservation(
 
         auth_path = secret_store.platform_auth_path("xhs")
         assert auth_path.exists()
-        assert stat.S_IMODE(auth_path.stat().st_mode) == 0o600
+        if os.name == "posix":
+            assert stat.S_IMODE(auth_path.stat().st_mode) == 0o600
+        else:
+            checks = {c.path: c for c in secret_store.check_permissions()}
+            assert auth_path in checks and checks[auth_path].ok
         loaded = secret_store.load_platform_auth("xhs")
         assert loaded is not None and loaded["cookies"]["web_session"] == "abcdef0123456789abcdef"
 
@@ -1558,6 +1563,8 @@ async def test_ephemeral_browser_spawns_on_demand_xvfb_clean_headed_options_and_
     monkeypatch.setitem(sys.modules, "playwright", fake_pw_pkg)
     monkeypatch.setitem(sys.modules, "playwright.async_api", fake_pw_async)
     monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("LET_DOT_WATCH_BROWSER_MODE", raising=False)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
 
     profile_dir = tmp_path / "profiles" / "xhs"

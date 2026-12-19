@@ -1,8 +1,10 @@
-"""Native Linux systemd unit generator and NAS Docker Compose helper (SPEC §2.2)."""
+"""Native Linux systemd unit generator (system + user) and NAS Docker Compose helper (SPEC §2.2)."""
 
 from __future__ import annotations
 
+import os
 import shlex
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -25,6 +27,27 @@ def _check(name: str, value: str) -> str:
     return value
 
 
+def _systemd_escape(value: str) -> str:
+    """Escape a value for systemd double-quoted directives and specifier expansion."""
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+
+
+def _systemd_quote(value: str) -> str:
+    """Quote a systemd value in double quotes when needed (or always safe for paths/env)."""
+    return f'"{_systemd_escape(value)}"'
+
+
+def _systemd_exec_join(args: Sequence[str]) -> str:
+    """Format an ExecStart command line safely for systemd (handles spaces, quotes, %, CJK)."""
+    parts: list[str] = []
+    for arg in args:
+        if any(ch.isspace() for ch in arg) or any(ch in arg for ch in ('"', "'", "\\", "%", ";")):
+            parts.append(_systemd_quote(arg))
+        else:
+            parts.append(arg)
+    return " ".join(parts)
+
+
 @dataclass(frozen=True, slots=True)
 class UnitOptions:
     let_dot_watch_bin: Path
@@ -34,6 +57,7 @@ class UnitOptions:
     host: str = "127.0.0.1"
     port: int = 8000
     tunnel_bin: Path = Path("/opt/let-dot-watch/bin/tunnel-client")
+    tunnel_health_port: int = TUNNEL_HEALTH_PORT
 
 
 def render_let_dot_watch_unit(opts: UnitOptions) -> str:
@@ -100,7 +124,7 @@ EnvironmentFile={data}/secrets/{TUNNEL_ENV_FILENAME}
 Environment=MCP_SERVER_URL={NATIVE_MCP_URL}
 Environment=MCP_OAUTH_DISCOVERY=disabled
 Environment="MCP_EXTRA_HEADERS=X-API-Key: file:{data}/secrets/mcp.key"
-Environment=HEALTH_LISTEN_ADDR=127.0.0.1:{TUNNEL_HEALTH_PORT}
+Environment=HEALTH_LISTEN_ADDR=127.0.0.1:{opts.tunnel_health_port}
 ExecStart={tunnel_bin} run --control-plane.api-key=file:{data}/secrets/openai.key
 Restart=always
 RestartSec=10
@@ -116,8 +140,90 @@ WantedBy=multi-user.target
 """
 
 
+def render_user_let_dot_watch_unit(opts: UnitOptions) -> str:
+    """Render a Linux `systemd --user` unit (no User=/Group=, no ProtectHome=, default.target)."""
+    if not 1 <= opts.port <= 65535:
+        raise ValueError("port 超出范围")
+    exec_start = _systemd_exec_join(
+        [
+            _check("let_dot_watch_bin", str(opts.let_dot_watch_bin)),
+            "serve",
+            "--host",
+            _check("host", opts.host),
+            "--port",
+            str(opts.port),
+        ]
+    )
+    data = _check("data_dir", str(opts.data_dir))
+    return f"""[Unit]
+Description=let-dot-watch personal content station (user service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment={_systemd_quote(f"LET_DOT_WATCH_DATA_DIR={data}")}
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory={_systemd_quote(data)}
+ExecStart={exec_start}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def render_user_tunnel_unit(opts: UnitOptions) -> str:
+    """Render a Linux `systemd --user` unit for OpenAI tunnel-client (zero inline secrets)."""
+    if not 1 <= opts.port <= 65535:
+        raise ValueError("port 超出范围")
+    if not 1 <= opts.tunnel_health_port <= 65535:
+        raise ValueError("tunnel_health_port 超出范围")
+    data = _check("data_dir", str(opts.data_dir))
+    host = _check("host", opts.host)
+    connect_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
+    mcp_url = f"http://{connect_host}:{opts.port}/mcp/"
+    env_file = f"{data}/secrets/{TUNNEL_ENV_FILENAME}"
+    mcp_key = f"{data}/secrets/mcp.key"
+    openai_key = f"{data}/secrets/openai.key"
+    exec_start = _systemd_exec_join(
+        [
+            _check("tunnel_bin", str(opts.tunnel_bin)),
+            "run",
+            f"--control-plane.api-key=file:{openai_key}",
+        ]
+    )
+    return f"""[Unit]
+Description=OpenAI tunnel-client for let-dot-watch MCP ({TUNNEL_IMAGE.split("@")[0]}, user service)
+After=network-online.target {LET_DOT_WATCH_UNIT}
+Wants=network-online.target {LET_DOT_WATCH_UNIT}
+
+[Service]
+Type=simple
+# Tunnel ID lives in 0600 tunnel.env; both API keys are read directly from 0600 files via file:.
+EnvironmentFile={_systemd_quote(env_file)}
+Environment={_systemd_quote(f"MCP_SERVER_URL={mcp_url}")}
+Environment=MCP_OAUTH_DISCOVERY=disabled
+Environment={_systemd_quote(f"MCP_EXTRA_HEADERS=X-API-Key: file:{mcp_key}")}
+Environment=HEALTH_LISTEN_ADDR=127.0.0.1:{opts.tunnel_health_port}
+WorkingDirectory={_systemd_quote(data)}
+ExecStart={exec_start}
+Restart=always
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
+"""
+
+
 def write_units(dest_dir: Path, opts: UnitOptions, *, with_tunnel: bool) -> list[Path]:
-    """Write unit files to `dest_dir` (e.g. /etc/systemd/system) and return paths."""
+    """Write system unit files to `dest_dir` (e.g. /etc/systemd/system) and return paths."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     written = [dest_dir / LET_DOT_WATCH_UNIT]
     written[0].write_text(render_let_dot_watch_unit(opts), encoding="utf-8")
@@ -125,8 +231,9 @@ def write_units(dest_dir: Path, opts: UnitOptions, *, with_tunnel: bool) -> list
         tunnel = dest_dir / TUNNEL_UNIT
         tunnel.write_text(render_tunnel_unit(opts), encoding="utf-8")
         written.append(tunnel)
-    for path in written:
-        path.chmod(0o644)
+    if os.name == "posix":
+        for path in written:
+            path.chmod(0o644)
     return written
 
 

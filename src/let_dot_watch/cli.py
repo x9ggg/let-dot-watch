@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import re
 import shutil
@@ -10,16 +11,25 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, Final, cast
+from typing import Annotated, Any, Final, TextIO, cast
 from urllib.parse import parse_qs, urlsplit
 
 import aiosqlite
 import click
 import httpx
+import structlog
 import typer
 
 from let_dot_watch.auth.manager import AuthManager
 from let_dot_watch.auth.youtube_oauth import TESTING_TRAP_WARNING_ZH
+from let_dot_watch.bootstrap.runner import (
+    EXIT_SECURITY_FAIL,
+    EXIT_SERVICE_FAIL,
+    BootstrapOptions,
+    BootstrapReport,
+    probe_local_instance,
+    run_bootstrap,
+)
 from let_dot_watch.config import (
     SUPPORTED_PLATFORMS,
     SecretError,
@@ -30,7 +40,11 @@ from let_dot_watch.config import (
 )
 from let_dot_watch.db import Database
 from let_dot_watch.net_guard import NetGuardError, extract_first_url, is_numeric_hashtag
-from let_dot_watch.setup.doctor import DoctorReport, run_doctor
+from let_dot_watch.platforms.paths import configure_console_utf8, sqlite_readonly_uri
+from let_dot_watch.platforms.security import safe_chmod
+from let_dot_watch.service.base import ServiceError, ServiceManager, ServiceSpec
+from let_dot_watch.service.manager import get_service_manager
+from let_dot_watch.setup.doctor import DoctorReport, host_os_name, run_doctor
 from let_dot_watch.setup.models import (
     ModelDownloadError,
     download_sensevoice_model,
@@ -49,11 +63,14 @@ from let_dot_watch.setup.tunnel import (
     TUNNEL_ENV_FILENAME,
     TUNNEL_HEALTH_PORT,
     TUNNEL_IMAGE,
+    TUNNEL_PROFILE_FILENAME,
     TunnelInstallError,
+    find_tunnel_client,
     install_native_binary,
     read_env_file,
     render_dot_prompt,
     render_tunnel_env,
+    render_tunnel_profile,
     write_secret_file,
 )
 from let_dot_watch.sources import (
@@ -69,6 +86,42 @@ app = typer.Typer(
     help="let-dot-watch 个人 NAS 内容处理站：YouTube / B 站 / 小红书 / 抖音 → 完整文字稿 → ChatGPT Dot。",
     no_args_is_help=True,
 )
+service_app = typer.Typer(
+    name="service",
+    help="管理用户级后台服务（macOS LaunchAgent / Windows 任务计划程序 / Linux systemd --user）。",
+    no_args_is_help=True,
+)
+app.add_typer(service_app, name="service")
+
+_LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _ensure_utf8_console() -> None:
+    """Reconfigure non-UTF-8 consoles (e.g. Windows GBK) so CJK output never crashes."""
+    for stream in (sys.stdout, sys.stderr):
+        encoding = str(getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if encoding and encoding != "utf8":
+            configure_console_utf8()
+            return
+
+
+_ensure_utf8_console()
+
+
+@app.callback()
+def _main_callback() -> None:
+    """let-dot-watch 命令行入口。"""
+    _ensure_utf8_console()
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").strip("[]").lower()
+    if host in _LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _load_settings(
@@ -125,8 +178,18 @@ def _format_timing(raw: Any) -> str:
 def _render_client_guides(settings: Settings, store: SecretStore, *, dot: bool = False) -> str:
     base = (settings.public_base_url or _default_server_url(settings)).rstrip("/")
     ingest_path = store.ingest_key_path
+    reveal_cmd = (
+        f'Get-Content "{ingest_path}"'
+        if host_os_name() == "windows"
+        else f'cat "{ingest_path}"'
+    )
+    tunnel_runner = (
+        "mcp-tunnel 容器"
+        if in_container()
+        else "后台 tunnel-client（`let-dot-watch up --dot` 托管）"
+    )
     mcp_line = (
-        "  Dot MCP  : 在 ChatGPT 插件/连接器设置中选择「No Auth」（mcp-tunnel 会自动读取 0600 "
+        f"  Dot MCP  : 在 ChatGPT 插件/连接器设置中选择「No Auth」（{tunnel_runner}会自动读取私有权限的 "
         f"`{store.mcp_key_path}` 注入 X-API-Key，并用 `{store.openai_key_path}` 认证控制面）\n"
         if dot
         else ""
@@ -134,7 +197,7 @@ def _render_client_guides(settings: Settings, store: SecretStore, *, dot: bool =
     return (
         "--- Chrome 扩展「交给 Dot」与 iOS 快捷指令配置（严禁泄露密钥到日志）---\n"
         f"  接口地址 : POST {base}/api/ingest\n"
-        f"  鉴权标头 : Authorization: Bearer <请运行 `cat {ingest_path}` 手动复制>\n"
+        f"  鉴权标头 : Authorization: Bearer <请在本机终端运行 `{reveal_cmd}` 手动复制>\n"
         '  请求正文 : {"url": "<当前网页链接或小红书/抖音分享文案>"}\n'
         f"{mcp_line}"
         "  Chrome   : chrome://extensions → 开启开发者模式 → 加载已解压扩展 `extension/`\n"
@@ -142,8 +205,28 @@ def _render_client_guides(settings: Settings, store: SecretStore, *, dot: bool =
     )
 
 
-def _prompt_optional(prompt_text: str, *, hide_input: bool = False) -> str:
+def _next_step_commands(*, dot: bool) -> list[str]:
+    """OS-aware "next steps" shown after `setup`."""
+    if in_container():
+        return compose_commands(dot=dot)
+    cmds = [
+        f"let-dot-watch up{' --dot' if dot else ''}",
+        "let-dot-watch doctor --json --strict",
+        "let-dot-watch login bilibili   # 或 youtube / xhs / douyin",
+    ]
+    if host_os_name() == "linux":
+        cmds.append("# NAS / Docker 部署可改用：")
+        cmds.extend(compose_commands(dot=dot))
+    return cmds
+
+
+def _prompt_optional(
+    prompt_text: str, *, hide_input: bool = False, non_interactive: bool = False
+) -> str:
     """Prompt for optional input; never block on /dev/tty when stdin is non-interactive."""
+    if non_interactive:
+        # Strictly never touch stdin in non-interactive (automation/agent) mode.
+        return ""
     if not sys.stdin.isatty():
         # Non-TTY stdin (e.g. piped input, CliRunner, or /dev/null): read a line directly
         # without invoking getpass (which opens /dev/tty and would hang in headless shells).
@@ -179,7 +262,7 @@ def setup(
     ] = False,
     data_dir: Annotated[
         Path | None,
-        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或 /data）。"),
+        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或平台标准用户数据目录）。"),
     ] = None,
     tunnel_id: Annotated[
         str | None,
@@ -191,12 +274,12 @@ def setup(
     ] = False,
     install_tunnel: Annotated[
         bool,
-        typer.Option("--install-tunnel/--no-install-tunnel", help="原生 Linux 模式：下载并校验官方 tunnel-client 二进制。"),
+        typer.Option("--install-tunnel/--no-install-tunnel", help="下载并校验官方 tunnel-client 原生二进制（macOS / Windows / Linux）。"),
     ] = False,
     tunnel_bin_dir: Annotated[
-        Path,
-        typer.Option("--tunnel-bin-dir", help="原生 tunnel-client 安装目录。"),
-    ] = Path("/opt/let-dot-watch/bin"),
+        Path | None,
+        typer.Option("--tunnel-bin-dir", help="原生 tunnel-client 安装目录（默认 <data_dir>/bin）。"),
+    ] = None,
     systemd_dir: Annotated[
         Path | None,
         typer.Option("--systemd-dir", help="生成原生 Linux systemd unit 文件的目标目录。"),
@@ -216,12 +299,13 @@ def setup(
         return
 
     settings = _load_settings(data_dir)
+    resolved_bin_dir = tunnel_bin_dir if tunnel_bin_dir is not None else settings.bin_dir
     db_info = asyncio.run(_init_storage(settings))
 
     store = SecretStore(settings.secrets_dir)
     created = store.ensure_keys()
 
-    typer.secho("✓ /data 目录与 SQLite WAL 数据库初始化完成", fg=typer.colors.GREEN)
+    typer.secho("✓ 数据目录与 SQLite WAL 数据库初始化完成", fg=typer.colors.GREEN)
     typer.echo(
         f"  数据目录 : {settings.data_dir}\n"
         f"  数据库   : {db_info['db_path']} (SQLite {db_info['sqlite_version']}, {db_info['journal_mode']})"
@@ -241,6 +325,7 @@ def setup(
             entered = _prompt_optional(
                 "请输入 OpenAI Runtime Key（留空跳过，稍后可重跑 `let-dot-watch setup --dot`）",
                 hide_input=True,
+                non_interactive=non_interactive,
             )
             if entered:
                 store.set_openai_key(entered)
@@ -253,23 +338,40 @@ def setup(
             resolved_tunnel_id = _prompt_optional(
                 "请输入 OpenAI Tunnel ID（例如 tunnel_xxx，留空可稍后配置）",
                 hide_input=False,
+                non_interactive=non_interactive,
             )
 
         saved_openai_key = store.get_openai_key()
         if resolved_tunnel_id:
             container_mode = in_container()
+            mcp_url = COMPOSE_MCP_URL if container_mode else NATIVE_MCP_URL
+            health_addr = (
+                f"0.0.0.0:{TUNNEL_HEALTH_PORT}"
+                if container_mode
+                else f"127.0.0.1:{TUNNEL_HEALTH_PORT}"
+            )
             env_text = render_tunnel_env(
                 tunnel_id=resolved_tunnel_id,
-                mcp_url=COMPOSE_MCP_URL if container_mode else NATIVE_MCP_URL,
-                health_addr=(
-                    f"0.0.0.0:{TUNNEL_HEALTH_PORT}"
-                    if container_mode
-                    else f"127.0.0.1:{TUNNEL_HEALTH_PORT}"
-                ),
+                mcp_url=mcp_url,
+                health_addr=health_addr,
             )
             write_secret_file(tunnel_env_path, env_text)
+            profile_path = settings.secrets_dir / TUNNEL_PROFILE_FILENAME
+            write_secret_file(
+                profile_path,
+                render_tunnel_profile(
+                    tunnel_id=resolved_tunnel_id,
+                    mcp_url=mcp_url,
+                    openai_key_path=store.openai_key_path,
+                    mcp_key_path=store.mcp_key_path,
+                    health_addr=health_addr,
+                ),
+            )
+            safe_chmod(tunnel_env_path, 0o600)
+            safe_chmod(profile_path, 0o600)
             typer.secho(
-                f"✓ 已生成 0600 隧道配置文件：{tunnel_env_path}（仅含 Tunnel ID；密钥通过 file: 只读挂载，官方镜像锁定 {TUNNEL_IMAGE}）",
+                f"✓ 已生成私有权限隧道配置文件：{tunnel_env_path} 与 {profile_path}"
+                f"（仅含 Tunnel ID；密钥通过 file: 只读引用，官方镜像锁定 {TUNNEL_IMAGE}）",
                 fg=typer.colors.GREEN,
             )
         if not saved_openai_key:
@@ -280,7 +382,7 @@ def setup(
 
         if install_tunnel:
             try:
-                bin_path = install_native_binary(tunnel_bin_dir)
+                bin_path = install_native_binary(resolved_bin_dir)
             except TunnelInstallError as exc:
                 typer.secho(f"✗ 安装原生 tunnel-client 失败：{exc}", fg=typer.colors.RED, err=True)
                 raise typer.Exit(code=1) from exc
@@ -293,7 +395,8 @@ def setup(
             data_dir=settings.data_dir,
             host=settings.host,
             port=settings.port,
-            tunnel_bin=tunnel_bin_dir / "tunnel-client",
+            tunnel_bin=find_tunnel_client(settings.data_dir, explicit=resolved_bin_dir / "tunnel-client")
+            or resolved_bin_dir / "tunnel-client",
         )
         written = write_units(systemd_dir, opts, with_tunnel=dot)
         typer.secho(
@@ -313,7 +416,7 @@ def setup(
 
     typer.secho(f"提示（YouTube）：{TESTING_TRAP_WARNING_ZH}", fg=typer.colors.YELLOW)
     typer.echo("\n下一步建议：")
-    for cmd in compose_commands(dot=dot):
+    for cmd in _next_step_commands(dot=dot):
         typer.echo(f"  $ {cmd}")
 
 
@@ -333,7 +436,7 @@ def login(
     ] = None,
     data_dir: Annotated[
         Path | None,
-        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或 /data）。"),
+        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或平台标准用户数据目录）。"),
     ] = None,
 ) -> None:
     """为指定平台生成一次性、10 分钟有效的临时网页扫码/授权链接。"""
@@ -357,7 +460,11 @@ def login(
     live_data: dict[str, Any] | None = None
     try:
         mcp_key = store.get_mcp_key()
-        with httpx.Client(timeout=5.0, follow_redirects=False) as client:
+        with httpx.Client(
+            timeout=5.0,
+            follow_redirects=False,
+            trust_env=not _is_loopback_url(resolved_server),
+        ) as client:
             resp = client.post(
                 f"{resolved_server}/api/login/sessions",
                 headers={"Authorization": f"Bearer {mcp_key}"},
@@ -395,7 +502,7 @@ def login(
         )
         typer.echo(f"  {link.url}")
         typer.echo(
-            "  请先启动 `let-dot-watch serve`（或 `docker compose up -d`），然后重新执行 `let-dot-watch login "
+            "  请先启动 `let-dot-watch up`（或 `let-dot-watch serve` / `docker compose up -d`），然后重新执行 `let-dot-watch login "
             f"{normalized}` 以由在线服务托管扫码会话。"
         )
 
@@ -412,24 +519,33 @@ def login(
 @app.command()
 def serve(
     host: Annotated[
-        str,
-        typer.Option("--host", help="监听地址（默认仅回环 127.0.0.1；容器内传 0.0.0.0）。"),
-    ] = "127.0.0.1",
+        str | None,
+        typer.Option(
+            "--host",
+            help="监听地址（默认读取 LET_DOT_WATCH_HOST，否则仅回环 127.0.0.1；容器内传 0.0.0.0）。",
+        ),
+    ] = None,
     port: Annotated[
-        int,
-        typer.Option("--port", min=1, max=65535, help="监听端口（默认 8000）。"),
-    ] = 8000,
+        int | None,
+        typer.Option(
+            "--port", min=1, max=65535, help="监听端口（默认读取 LET_DOT_WATCH_PORT，否则 8000）。"
+        ),
+    ] = None,
     data_dir: Annotated[
         Path | None,
-        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或 /data）。"),
+        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或平台标准用户数据目录）。"),
     ] = None,
 ) -> None:
     """以严格单 Worker 模式启动 Uvicorn（FastAPI + MCP + 进程内流水线）。"""
+    settings = _load_settings(data_dir, host=host, port=port)
+    _run_server(settings)
+
+
+def _run_server(settings: Settings) -> None:
     import uvicorn
 
     from let_dot_watch.app import create_app
 
-    settings = _load_settings(data_dir, host=host, port=port)
     settings.ensure_dirs()
     SecretStore(settings.secrets_dir).ensure_keys()
     configure_logging(settings.log_level)
@@ -437,10 +553,12 @@ def serve(
     asgi_app = create_app(settings)
     uvicorn.run(
         asgi_app,
-        host=host,
-        port=port,
+        host=settings.host,
+        port=settings.port,
         workers=1,
         log_level=settings.log_level.lower(),
+        # Never log request lines: `/login/{session_id}?token=...` must not reach access logs.
+        access_log=False,
     )
 
 
@@ -518,7 +636,7 @@ def ingest(
     ] = None,
     data_dir: Annotated[
         Path | None,
-        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或 /data）。"),
+        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或平台标准用户数据目录）。"),
     ] = None,
     local_only: Annotated[
         bool,
@@ -533,7 +651,11 @@ def ingest(
         resolved_server = (server_url or _default_server_url(settings)).rstrip("/")
         try:
             ingest_key = store.get_ingest_key()
-            with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+            with httpx.Client(
+                timeout=10.0,
+                follow_redirects=False,
+                trust_env=not _is_loopback_url(resolved_server),
+            ) as client:
                 resp = client.post(
                     f"{resolved_server}/api/ingest",
                     headers={"Authorization": f"Bearer {ingest_key}"},
@@ -608,7 +730,7 @@ def doctor(
     ] = False,
     data_dir: Annotated[
         Path | None,
-        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或 /data）。"),
+        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或平台标准用户数据目录）。"),
     ] = None,
     server_url: Annotated[
         str | None,
@@ -649,7 +771,7 @@ def doctor(
 
 async def _collect_status(settings: Settings, *, limit: int) -> dict[str, Any]:
     now = time.time()
-    async with aiosqlite.connect(f"file:{settings.db_path}?mode=ro", uri=True) as conn:
+    async with aiosqlite.connect(sqlite_readonly_uri(settings.db_path), uri=True) as conn:
         conn.row_factory = aiosqlite.Row
 
         cur = await conn.execute("SELECT * FROM sources ORDER BY id ASC;")
@@ -763,7 +885,7 @@ def status(
     ] = 10,
     data_dir: Annotated[
         Path | None,
-        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或 /data）。"),
+        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或平台标准用户数据目录）。"),
     ] = None,
 ) -> None:
     """查看队列深度、四平台收藏夹水位、最近条目 T1/T2/T3 耗时、初筛数量与缓存占用。"""
@@ -855,7 +977,7 @@ def release(
     ],
     data_dir: Annotated[
         Path | None,
-        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或 /data）。"),
+        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或平台标准用户数据目录）。"),
     ] = None,
 ) -> None:
     """手动放行被本地初筛拦截的条目（以 priority=0 跳过初筛进入完整处理）。"""
@@ -1098,7 +1220,7 @@ def bind(
     ] = False,
     data_dir: Annotated[
         Path | None,
-        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或 /data）。"),
+        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或平台标准用户数据目录）。"),
     ] = None,
 ) -> None:
     """为指定平台绑定唯一专用收藏夹/播放列表（首次或换夹自动启用静默基线，绝不历史刷屏）。"""
@@ -1161,7 +1283,7 @@ def unbind(
     ],
     data_dir: Annotated[
         Path | None,
-        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或 /data）。"),
+        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或平台标准用户数据目录）。"),
     ] = None,
 ) -> None:
     """停用指定平台的专用收藏夹后台巡检（保留历史文字稿，不影响随时分享直达）。"""
@@ -1198,7 +1320,7 @@ def unbind(
 def download_model(
     data_dir: Annotated[
         Path | None,
-        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或 /data）。"),
+        typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或平台标准用户数据目录）。"),
     ] = None,
     force: Annotated[
         bool,
@@ -1257,4 +1379,428 @@ def download_model(
         typer.echo("  如未安装 `sherpa-onnx`，请执行 `uv sync --extra asr` 或 Docker 镜像默认已内置。")
 
 
-__all__ = ["app", "extract_collection_id"]
+# --------------------------------------------------------------------------------------
+# Cross-platform bootstrap / up / down / service
+# --------------------------------------------------------------------------------------
+_DataDirOpt = Annotated[
+    Path | None,
+    typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或平台标准用户数据目录）。"),
+]
+_HostOpt = Annotated[
+    str | None,
+    typer.Option("--host", help="监听地址（默认读取 LET_DOT_WATCH_HOST，否则 127.0.0.1）。"),
+]
+_PortOpt = Annotated[
+    int | None,
+    typer.Option("--port", min=1, max=65535, help="监听端口（默认读取 LET_DOT_WATCH_PORT，否则 8000）。"),
+]
+_DotOpt = Annotated[
+    bool,
+    typer.Option("--dot", help="同时管理 ChatGPT Dot 隧道（tunnel-client）后台服务。"),
+]
+_JsonOpt = Annotated[
+    bool,
+    typer.Option("--json", help="以 JSON 格式输出结构化结果。"),
+]
+
+_SERVICE_READY_TIMEOUT_SEC: Final = 15.0
+
+
+class _CurrentStderr:
+    """File-like proxy that always writes to the *current* ``sys.stderr``."""
+
+    def write(self, data: str) -> int:
+        return sys.stderr.write(data)
+
+    def flush(self) -> None:
+        sys.stderr.flush()
+
+
+def _route_logs_to_stderr(level: str = "WARNING") -> None:
+    """Send structured logs to stderr so `--json` keeps stdout a single pure JSON document."""
+    configure_logging(level)
+    structlog.configure(
+        logger_factory=structlog.PrintLoggerFactory(file=cast(TextIO, _CurrentStderr()))
+    )
+
+
+def _print_bootstrap_human(report: BootstrapReport) -> None:
+    color = {
+        "ready": typer.colors.GREEN,
+        "needs_user_action": typer.colors.YELLOW,
+        "failed": typer.colors.RED,
+    }[report.status]
+    typer.secho(
+        f"let-dot-watch bootstrap：{report.status}（exit {report.exit_code}）", fg=color
+    )
+    typer.echo(f"  平台     : {report.platform}/{report.arch}")
+    typer.echo(f"  数据目录 : {report.data_dir}")
+    typer.echo(f"  服务地址 : {report.server_url}")
+    typer.echo(f"  本机就绪 : {'是' if report.local_ready else '否'}   完整连通 : {'是' if report.fully_connected else '否'}")
+    for step in report.steps:
+        badge = {"ok": "OK  ", "skipped": "SKIP", "warn": "WARN", "fail": "FAIL"}[step.status]
+        typer.echo(f"  [{badge}] {step.name:<16} {step.detail}")
+    if report.next_actions:
+        typer.echo("\n需要你亲自完成：")
+        for action in report.next_actions:
+            typer.echo(f"  - {action['title']}：{action['command_or_hint']}")
+
+
+@app.command()
+def bootstrap(
+    data_dir: _DataDirOpt = None,
+    host: _HostOpt = None,
+    port: _PortOpt = None,
+    dot: Annotated[
+        bool,
+        typer.Option("--dot/--no-dot", help="接入 ChatGPT Dot：准备 tunnel-client 并检查隧道凭据。"),
+    ] = False,
+    install_model: Annotated[
+        bool,
+        typer.Option("--install-model/--no-install-model", help="下载 SenseVoiceSmall INT8 离线语音模型。"),
+    ] = True,
+    install_browser: Annotated[
+        bool,
+        typer.Option("--install-browser/--no-install-browser", help="安装 Playwright Chromium（小红书/抖音扫码）。"),
+    ] = True,
+    install_tunnel: Annotated[
+        bool | None,
+        typer.Option(
+            "--install-tunnel/--no-install-tunnel",
+            help="下载并校验官方 tunnel-client（默认仅在 --dot 时安装）。",
+        ),
+    ] = None,
+    install_service: Annotated[
+        bool,
+        typer.Option("--install-service/--no-install-service", help="注册用户级后台自启服务。"),
+    ] = True,
+    start: Annotated[
+        bool,
+        typer.Option("--start/--no-start", help="注册后立即启动后台服务并做在线自检。"),
+    ] = True,
+    non_interactive: Annotated[
+        bool,
+        typer.Option("--non-interactive", help="全程不读取标准输入（Agent / 安装脚本模式）。"),
+    ] = False,
+    json_output: _JsonOpt = False,
+) -> None:
+    """一键幂等初始化：数据目录与密钥、FFmpeg、模型、浏览器、隧道、后台服务与体检。"""
+
+    def _progress(message: str) -> None:
+        typer.echo(message, err=True)
+
+    _route_logs_to_stderr()
+    opts = BootstrapOptions(
+        data_dir=data_dir,
+        host=host,
+        port=port,
+        dot=dot,
+        install_model=install_model,
+        install_browser=install_browser,
+        install_tunnel=install_tunnel,
+        install_service=install_service,
+        start=start,
+        non_interactive=non_interactive,
+        progress=_progress,
+    )
+    report = run_bootstrap(opts)
+    if json_output:
+        typer.echo(report.to_json())
+    else:
+        _print_bootstrap_human(report)
+    raise typer.Exit(code=report.exit_code)
+
+
+def _read_tunnel_id(settings: Settings) -> str:
+    env = read_env_file(settings.secrets_dir / TUNNEL_ENV_FILENAME)
+    return env.get("CONTROL_PLANE_TUNNEL_ID", "").strip()
+
+
+def _build_service_spec(settings: Settings, *, dot: bool, require_ready_tunnel: bool) -> ServiceSpec:
+    tunnel_bin = find_tunnel_client(settings.data_dir) if dot else None
+    if require_ready_tunnel:
+        store = SecretStore(settings.secrets_dir)
+        try:
+            has_key = store.has_openai_key()
+        except (OSError, SecretError):
+            has_key = False
+        with_tunnel = bool(dot and tunnel_bin is not None and has_key and _read_tunnel_id(settings))
+    else:
+        with_tunnel = dot
+    return ServiceSpec(
+        data_dir=settings.data_dir,
+        let_dot_watch_bin=Path(shutil.which("let-dot-watch") or sys.argv[0]),
+        host=settings.host,
+        port=settings.port,
+        with_tunnel=with_tunnel,
+        tunnel_bin=tunnel_bin,
+    )
+
+
+def _service_manager() -> ServiceManager:
+    try:
+        return get_service_manager()
+    except ServiceError as exc:
+        typer.secho(f"✗ {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=EXIT_SERVICE_FAIL) from exc
+
+
+async def _wait_for_instance(
+    settings: Settings, *, timeout_sec: float
+) -> tuple[str, str]:
+    url = _default_server_url(settings)
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    state, detail = await probe_local_instance(url, settings.data_dir)
+    while state not in ("ours", "foreign") and time.monotonic() < deadline:
+        await asyncio.sleep(0.5)
+        state, detail = await probe_local_instance(url, settings.data_dir)
+    return state, detail
+
+
+def _dot_tunnel_warnings(settings: Settings, spec: ServiceSpec, *, dot: bool) -> None:
+    if not dot or spec.with_tunnel:
+        return
+    if spec.tunnel_bin is None:
+        typer.secho(
+            "! 未找到 tunnel-client：运行 `let-dot-watch bootstrap --dot`（macOS 也可 "
+            "`brew install openai/tools/tunnel-client`）后重试。",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+    else:
+        typer.secho(
+            "! 尚未配置 Dot 隧道凭据：请在本机终端亲自运行 `let-dot-watch setup --dot`（切勿把密钥粘贴到 AI 对话中）。",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+
+
+@app.command()
+def up(
+    data_dir: _DataDirOpt = None,
+    host: _HostOpt = None,
+    port: _PortOpt = None,
+    dot: _DotOpt = False,
+    foreground: Annotated[
+        bool,
+        typer.Option("--foreground", help="在当前终端前台运行服务（不注册后台服务）。"),
+    ] = False,
+) -> None:
+    """启动 let-dot-watch（默认注册并接管用户级后台服务；--foreground 前台运行）。"""
+    settings = _load_settings(data_dir, host=host, port=port)
+    if foreground or in_container():
+        if dot:
+            typer.secho(
+                "! 前台模式只运行 let-dot-watch 服务；tunnel-client 请用 `let-dot-watch service start --dot` "
+                "或 Docker Compose `--profile dot` 托管。",
+                fg=typer.colors.YELLOW,
+                err=True,
+            )
+        _run_server(settings)
+        return
+
+    asyncio.run(_init_storage(settings))
+    SecretStore(settings.secrets_dir).ensure_keys()
+    spec = _build_service_spec(settings, dot=dot, require_ready_tunnel=True)
+    _dot_tunnel_warnings(settings, spec, dot=dot)
+
+    state, detail = asyncio.run(probe_local_instance(_default_server_url(settings), settings.data_dir))
+    if state == "foreign":
+        typer.secho(
+            f"✗ PORT_CONFLICT：端口 {settings.port} 已被非本实例进程占用（{detail}）。"
+            "切勿强杀未知进程，请改用 `--port <PORT>`。",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=EXIT_SECURITY_FAIL)
+
+    manager = _service_manager()
+    try:
+        manager.install(spec)
+        if state == "ours":
+            manager.restart(spec)
+        else:
+            manager.start(spec)
+    except ServiceError as exc:
+        typer.secho(f"✗ 启动后台服务失败：{exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=EXIT_SERVICE_FAIL) from exc
+
+    ready_state, ready_detail = asyncio.run(
+        _wait_for_instance(settings, timeout_sec=_SERVICE_READY_TIMEOUT_SEC)
+    )
+    if ready_state == "foreign":
+        typer.secho(f"✗ PORT_CONFLICT：{ready_detail}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=EXIT_SECURITY_FAIL)
+    if ready_state != "ours":
+        typer.secho(
+            f"✗ 后台服务未在 {_SERVICE_READY_TIMEOUT_SEC:.0f}s 内就绪（{ready_detail}）；"
+            f"请查看 `{settings.logs_dir}` 或运行 `let-dot-watch up --foreground` 排查。",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=EXIT_SERVICE_FAIL)
+    backend = getattr(manager, "backend_name", type(manager).__name__)
+    tunnel_note = "（含 tunnel-client）" if spec.with_tunnel else ""
+    typer.secho(
+        f"✓ let-dot-watch 已通过 {backend} 后台运行{tunnel_note}：{_default_server_url(settings)}",
+        fg=typer.colors.GREEN,
+    )
+
+
+@app.command()
+def down(data_dir: _DataDirOpt = None) -> None:
+    """停止 let-dot-watch 后台服务（含已安装的 tunnel-client）。"""
+    settings = _load_settings(data_dir)
+    manager = _service_manager()
+    spec = _build_service_spec(settings, dot=False, require_ready_tunnel=False)
+    try:
+        current = manager.status(spec)
+        if current.tunnel_installed:
+            spec = _build_service_spec(settings, dot=True, require_ready_tunnel=False)
+        manager.stop(spec)
+    except ServiceError as exc:
+        typer.secho(f"✗ 停止后台服务失败：{exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=EXIT_SERVICE_FAIL) from exc
+    typer.secho("✓ 已停止 let-dot-watch 后台服务。", fg=typer.colors.GREEN)
+
+
+def _run_service_action(
+    action: str,
+    *,
+    data_dir: Path | None,
+    host: str | None,
+    port: int | None,
+    dot: bool,
+    json_output: bool,
+) -> None:
+    settings = _load_settings(data_dir, host=host, port=port)
+    manager = _service_manager()
+    require_ready = action in {"install", "start", "restart"}
+    if action == "install":
+        settings.ensure_dirs()
+    spec = _build_service_spec(settings, dot=dot, require_ready_tunnel=require_ready)
+    paths: list[Path] = []
+    try:
+        if action == "install":
+            paths = manager.install(spec)
+        elif action == "start":
+            manager.start(spec)
+        elif action == "stop":
+            manager.stop(spec)
+        elif action == "restart":
+            manager.restart(spec)
+        elif action == "uninstall":
+            paths = manager.uninstall(spec)
+        current = manager.status(spec)
+    except ServiceError as exc:
+        if json_output:
+            typer.echo(
+                json.dumps(
+                    {"action": action, "ok": False, "error": str(exc)},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            typer.secho(f"✗ service {action} 失败：{exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=EXIT_SERVICE_FAIL) from exc
+
+    payload = {
+        "action": action,
+        "ok": True,
+        "data_dir": str(settings.data_dir),
+        "server_url": _default_server_url(settings),
+        "with_tunnel": spec.with_tunnel,
+        "paths": [str(p) for p in paths],
+        "status": current.to_dict(),
+    }
+    if json_output:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if action != "status":
+        typer.secho(f"✓ service {action} 完成（{current.backend}）", fg=typer.colors.GREEN)
+        if not json_output:
+            _dot_tunnel_warnings(settings, spec, dot=dot and require_ready)
+    typer.echo(
+        f"  backend={current.backend} installed={current.installed} running={current.running} "
+        f"tunnel_installed={current.tunnel_installed} tunnel_running={current.tunnel_running}"
+    )
+    if current.detail:
+        typer.echo(f"  {current.detail}")
+    for p in paths:
+        typer.echo(f"  - {p}")
+
+
+@service_app.command("install")
+def service_install(
+    data_dir: _DataDirOpt = None,
+    host: _HostOpt = None,
+    port: _PortOpt = None,
+    dot: _DotOpt = False,
+    json_output: _JsonOpt = False,
+) -> None:
+    """注册用户级后台服务（不立即启动）。"""
+    _run_service_action("install", data_dir=data_dir, host=host, port=port, dot=dot, json_output=json_output)
+
+
+@service_app.command("start")
+def service_start(
+    data_dir: _DataDirOpt = None,
+    host: _HostOpt = None,
+    port: _PortOpt = None,
+    dot: _DotOpt = False,
+    json_output: _JsonOpt = False,
+) -> None:
+    """启动已注册的后台服务。"""
+    _run_service_action("start", data_dir=data_dir, host=host, port=port, dot=dot, json_output=json_output)
+
+
+@service_app.command("stop")
+def service_stop(
+    data_dir: _DataDirOpt = None,
+    host: _HostOpt = None,
+    port: _PortOpt = None,
+    dot: _DotOpt = False,
+    json_output: _JsonOpt = False,
+) -> None:
+    """停止后台服务。"""
+    _run_service_action("stop", data_dir=data_dir, host=host, port=port, dot=dot, json_output=json_output)
+
+
+@service_app.command("restart")
+def service_restart(
+    data_dir: _DataDirOpt = None,
+    host: _HostOpt = None,
+    port: _PortOpt = None,
+    dot: _DotOpt = False,
+    json_output: _JsonOpt = False,
+) -> None:
+    """重启后台服务。"""
+    _run_service_action("restart", data_dir=data_dir, host=host, port=port, dot=dot, json_output=json_output)
+
+
+@service_app.command("status")
+def service_status(
+    data_dir: _DataDirOpt = None,
+    host: _HostOpt = None,
+    port: _PortOpt = None,
+    dot: _DotOpt = False,
+    json_output: _JsonOpt = False,
+) -> None:
+    """查看后台服务状态。"""
+    _run_service_action("status", data_dir=data_dir, host=host, port=port, dot=dot, json_output=json_output)
+
+
+@service_app.command("uninstall")
+def service_uninstall(
+    data_dir: _DataDirOpt = None,
+    host: _HostOpt = None,
+    port: _PortOpt = None,
+    dot: _DotOpt = False,
+    json_output: _JsonOpt = False,
+) -> None:
+    """停止并移除后台服务配置（保留数据目录与密钥）。"""
+    _run_service_action("uninstall", data_dir=data_dir, host=host, port=port, dot=dot, json_output=json_output)
+
+
+__all__ = ["app", "extract_collection_id", "service_app"]

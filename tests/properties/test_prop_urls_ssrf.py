@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import ipaddress
 import os
+import subprocess
 import tempfile
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -609,13 +610,30 @@ def test_anti_toctou_detects_symlink_inode_swap_and_tamper(tmp_path: Path) -> No
     with pytest.raises(FileVerificationError):
         open_verified_readonly(target, expected_sha256=meta.sha256)
 
-    # Symlink attack -> rejected via O_NOFOLLOW!
+    # Symlink / NTFS reparse point attack -> rejected atomically!
     secret_file = tmp_path / "other.key"
     secret_file.write_bytes(b"secret")
     link = tmp_path / "evil_link.bin"
-    link.symlink_to(secret_file)
-    with pytest.raises(FileVerificationError):
-        open_verified_readonly(link)
+    try:
+        link.symlink_to(secret_file)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            # Unprivileged Windows without Developer Mode: test NTFS junction reparse point.
+            target_dir = tmp_path / "secret_dir"
+            target_dir.mkdir()
+            junction = tmp_path / "evil_junction"
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction), str(target_dir)],
+                check=True,
+                capture_output=True,
+            )
+            with pytest.raises(FileVerificationError):
+                open_verified_readonly(junction)
+        else:
+            raise
+    else:
+        with pytest.raises(FileVerificationError):
+            open_verified_readonly(link)
 
 
 async def test_range_resume_strips_sensitive_headers_persistently_after_cross_origin_redirect(

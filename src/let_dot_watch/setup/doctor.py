@@ -16,6 +16,7 @@ Checks (in order, never leaking secret values):
 from __future__ import annotations
 
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,7 +37,8 @@ from let_dot_watch.config import (
 from let_dot_watch.db import MIN_SQLITE_VERSION
 from let_dot_watch.mcp.delivery import signing_key, subscription_aad, validate_callback_url
 from let_dot_watch.media.asr import SenseVoiceASRBackend
-from let_dot_watch.media.audio import FFmpegUnavailableError, find_ffmpeg
+from let_dot_watch.media.audio import probe_ffmpeg_capabilities
+from let_dot_watch.platforms.paths import compute_instance_id, sqlite_readonly_uri
 from let_dot_watch.setup.systemd import in_container
 from let_dot_watch.setup.tunnel import (
     COMPOSE_HEALTH_URL,
@@ -44,6 +46,8 @@ from let_dot_watch.setup.tunnel import (
     TUNNEL_ENV_FILENAME,
     TUNNEL_IMAGE,
     TUNNEL_VERSION,
+    TunnelInstallError,
+    detect_host_os,
     dot_prompt_is_complete,
     probe_tunnel_health,
     read_env_file,
@@ -68,8 +72,52 @@ REQUIRED_TABLES: Final[tuple[str, ...]] = (
 
 HARDWARE_NOTE: Final[str] = (
     "目标硬件：零刻 Beelink ME mini（Intel N200 4 核 4 线程 + 12GB 内存，兼容 N100 4 核 NAS）；"
+    "同样支持 macOS / Windows / Linux 桌面原生运行；"
     "默认调度：快车道=4、慢车道 ASR=1（3 线程）、85°C 温控冷却 30s、2GB 媒体缓存 LRU。"
 )
+
+#: Checks whose non-failure is required for ``local_ready``.
+LOCAL_CORE_CHECKS: Final[tuple[str, ...]] = ("sqlite", "secrets", "ffmpeg")
+
+
+def host_os_name() -> str:
+    """Return ``darwin`` / ``windows`` / ``linux`` (falls back to ``sys.platform``)."""
+    try:
+        return detect_host_os()
+    except TunnelInstallError:
+        return sys.platform
+
+
+def _tunnel_start_hint() -> str:
+    if in_container():
+        return "启动 `docker compose -f docker/compose.yml --profile dot up -d`。"
+    host = host_os_name()
+    if host == "darwin":
+        return "运行 `let-dot-watch up --dot`（由 LaunchAgent 后台托管 tunnel-client）。"
+    if host == "windows":
+        return "运行 `let-dot-watch up --dot`（由任务计划程序 `\\let-dot-watch\\` 后台托管 tunnel-client）。"
+    return (
+        "运行 `let-dot-watch up --dot`（`systemctl --user start let-dot-watch-tunnel.service`），"
+        "NAS 上则执行 `docker compose -f docker/compose.yml --profile dot up -d`。"
+    )
+
+
+def _server_start_hint() -> str:
+    if in_container():
+        return "运行 `docker compose -f docker/compose.yml up -d`，再执行 `let-dot-watch doctor`。"
+    return (
+        "运行 `let-dot-watch up`（后台用户级服务）或 `let-dot-watch serve`（前台），"
+        "再执行 `let-dot-watch doctor`。"
+    )
+
+
+def _ffmpeg_install_hint() -> str:
+    host = host_os_name()
+    if host == "darwin":
+        return "macOS 执行 `brew install ffmpeg`。"
+    if host == "windows":
+        return "Windows 执行 `winget install -e --id Gyan.FFmpeg`，然后重新打开终端。"
+    return "Linux 执行 `sudo apt-get install -y ffmpeg`（Docker 镜像已内置）。"
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,10 +151,43 @@ class DoctorReport:
 
     checks: tuple[CheckResult, ...]
     hardware_note: str = HARDWARE_NOTE
+    platform: str = ""
+    data_dir: str = ""
+    strict_live: bool = False
 
     @property
     def ok(self) -> bool:
         return all(c.status != "fail" for c in self.checks)
+
+    def get(self, check_id: str) -> CheckResult | None:
+        return next((c for c in self.checks if c.id == check_id), None)
+
+    @property
+    def local_ready(self) -> bool:
+        """Local core (SQLite, secrets, FFmpeg; plus live MCP when strict) is usable."""
+        for check_id in LOCAL_CORE_CHECKS:
+            check = self.get(check_id)
+            if check is None or check.status == "fail":
+                return False
+        if self.strict_live:
+            mcp = self.get("mcp")
+            if mcp is None or mcp.status != "pass":
+                return False
+        return True
+
+    @property
+    def fully_connected(self) -> bool:
+        """Local ready AND Dot tunnel ready AND at least one active MCP Events subscription."""
+        if not self.local_ready:
+            return False
+        tunnel = self.get("tunnel")
+        events = self.get("events")
+        if tunnel is None or tunnel.status != "pass" or not tunnel.details.get("dot_enabled"):
+            return False
+        if events is None:
+            return False
+        active_subs = int(events.details.get("active_subscriptions", 0) or 0)
+        return events.status == "pass" or active_subs > 0
 
     @property
     def counts(self) -> dict[str, int]:
@@ -121,6 +202,10 @@ class DoctorReport:
             "ok": self.ok,
             "counts": self.counts,
             "hardware_note": self.hardware_note,
+            "platform": self.platform or host_os_name(),
+            "data_dir": self.data_dir,
+            "local_ready": self.local_ready,
+            "fully_connected": self.fully_connected,
             "checks": [c.to_dict() for c in self.checks],
         }
 
@@ -147,7 +232,7 @@ async def _check_sqlite(settings: Settings) -> tuple[CheckResult, bool]:
         )
 
     try:
-        async with aiosqlite.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        async with aiosqlite.connect(sqlite_readonly_uri(db_path), uri=True) as conn:
             conn.row_factory = aiosqlite.Row
             cur = await conn.execute("SELECT sqlite_version();")
             ver_row = await cur.fetchone()
@@ -234,6 +319,17 @@ def _check_secrets(settings: Settings) -> CheckResult:
     bad_perms = [
         f"{p.path.name} ({oct(p.mode)})" for p in perm_checks if not p.ok
     ]
+    permission_issues = [
+        {
+            "name": p.path.name,
+            "mode": oct(p.mode),
+            "mechanism": p.mechanism,
+            "reason": p.reason,
+        }
+        for p in perm_checks
+        if not p.ok
+    ]
+    mechanisms = sorted({p.mechanism for p in perm_checks})
 
     missing: list[str] = []
     mcp_key: str | None = None
@@ -259,6 +355,8 @@ def _check_secrets(settings: Settings) -> CheckResult:
         "secrets_dir": str(store.secrets_dir),
         "checked_entries": len(perm_checks),
         "bad_permissions": bad_perms,
+        "permission_issues": permission_issues,
+        "mechanism": mechanisms[0] if len(mechanisms) == 1 else mechanisms,
         "missing_keys": missing,
         "keys_isolated": isolated,
         "has_openai_key": store.has_openai_key(),
@@ -283,41 +381,86 @@ def _check_secrets(settings: Settings) -> CheckResult:
             details=details,
         )
     if bad_perms:
+        if os.name == "nt":
+            reasons = sorted({p.reason for p in perm_checks if not p.ok and p.reason})
+            summary = (
+                "密钥 NTFS DACL 过宽（必须仅当前用户 + SYSTEM 可访问）："
+                f"{', '.join(p.path.name for p in perm_checks if not p.ok)}"
+                + (f"（{'; '.join(reasons)}）" if reasons else "")
+            )
+            fix = (
+                "重新运行 `let-dot-watch setup` 或 `let-dot-watch bootstrap`，自动恢复受保护的私有 "
+                f"NTFS DACL（{store.secrets_dir}）；切勿手动授予 Everyone/Users 访问权限。"
+            )
+        else:
+            summary = f"密钥权限过宽（必须目录 0700、文件 0600）：{', '.join(bad_perms)}"
+            fix = f"执行 `chmod 0700 {store.secrets_dir} && chmod 0600 {store.secrets_dir}/*`。"
         return CheckResult(
             id="secrets",
             layer="security",
             status="fail",
-            summary=f"密钥权限过宽（必须目录 0700、文件 0600）：{', '.join(bad_perms)}",
-            fix=f"执行 `chmod 0700 {store.secrets_dir} && chmod 0600 {store.secrets_dir}/*`。",
+            summary=summary,
+            fix=fix,
             details=details,
         )
 
+    summary_ok = (
+        "secrets 目录与密钥文件均为私有 NTFS DACL（当前用户 + SYSTEM），mcp.key 与 ingest.key 严格隔离"
+        if os.name == "nt"
+        else "secrets 目录 0700、密钥文件 0600，mcp.key 与 ingest.key 严格隔离"
+    )
     return CheckResult(
         id="secrets",
         layer="security",
         status="pass",
-        summary="secrets 目录 0700、密钥文件 0600，mcp.key 与 ingest.key 严格隔离",
+        summary=summary_ok,
         details=details,
     )
 
 
 def _check_ffmpeg() -> CheckResult:
-    try:
-        ffmpeg_path = find_ffmpeg()
-    except FFmpegUnavailableError:
+    caps = probe_ffmpeg_capabilities()
+    ffmpeg_path = caps.get("path")
+    details: dict[str, Any] = {
+        "path": ffmpeg_path,
+        "version": caps.get("version"),
+        "supports_fd_protocol": bool(caps.get("supports_fd_protocol")),
+    }
+    if not caps.get("available"):
+        if caps.get("error"):
+            details["error"] = str(caps["error"])[:300]
+        summary = (
+            "未找到 ffmpeg 可执行文件（音频解码与关键帧抽取不可用）"
+            if not ffmpeg_path
+            else f"ffmpeg 无法正常运行：{ffmpeg_path}"
+        )
         return CheckResult(
             id="ffmpeg",
             layer="media",
             status="fail",
-            summary="未找到 ffmpeg 可执行文件（音频解码与关键帧抽取不可用）",
-            fix="Linux 执行 `sudo apt-get install -y ffmpeg`；macOS 执行 `brew install ffmpeg`。",
+            summary=summary,
+            fix=_ffmpeg_install_hint(),
+            details=details,
+        )
+    version_str = f" {details['version']}" if details["version"] else ""
+    if not details["supports_fd_protocol"]:
+        return CheckResult(
+            id="ffmpeg",
+            layer="media",
+            status="warn",
+            summary=(
+                f"FFmpeg{version_str} 可用（{ffmpeg_path}），但不支持 `fd:` 输入协议；"
+                "将回退为 stdin 管道流式解码（功能正常，性能略低）"
+            ),
+            fix="升级到较新版本的 FFmpeg。" + _ffmpeg_install_hint(),
+            details=details,
         )
     return CheckResult(
         id="ffmpeg",
         layer="media",
         status="pass",
-        summary=f"FFmpeg 可用：{ffmpeg_path}",
-        details={"path": ffmpeg_path},
+        summary=f"FFmpeg{version_str} 可用：{ffmpeg_path}",
+        details=details,
     )
 
 
@@ -364,7 +507,7 @@ async def _load_sources(settings: Settings) -> dict[str, dict[str, Any]]:
     if not settings.db_path.is_file():
         return {}
     try:
-        async with aiosqlite.connect(f"file:{settings.db_path}?mode=ro", uri=True) as conn:
+        async with aiosqlite.connect(sqlite_readonly_uri(settings.db_path), uri=True) as conn:
             conn.row_factory = aiosqlite.Row
             cur = await conn.execute("SELECT * FROM sources;")
             rows = await cur.fetchall()
@@ -595,6 +738,33 @@ def _check_single_platform(
     )
 
 
+def check_healthz_payload(payload: Any, data_dir: Path) -> str | None:
+    """Return a problem description if ``payload`` is not THIS let-dot-watch instance."""
+    if not isinstance(payload, dict) or payload.get("service") != "let-dot-watch":
+        return (
+            "安全拦截：端口上运行的不是 let-dot-watch 服务（/healthz 缺少 service=let-dot-watch 标识），"
+            "疑似端口冲突或劫持，已拒绝发送任何密钥"
+        )
+    remote_id = payload.get("instance_id")
+    if remote_id is not None:
+        expected_id = compute_instance_id(data_dir)
+        if not isinstance(remote_id, str) or not constant_time_equals(remote_id, expected_id):
+            return (
+                "安全拦截：端口上运行的是另一套数据目录的 let-dot-watch 实例"
+                f"（instance_id 不匹配，期望 {expected_id}），已拒绝发送任何密钥"
+            )
+    return None
+
+
+def verify_healthz_identity(response: httpx.Response, data_dir: Path) -> str | None:
+    """Validate a ``/healthz`` 200 response identity; ``None`` means it is our instance."""
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    return check_healthz_payload(payload, data_dir)
+
+
 async def _check_mcp(
     settings: Settings,
     store: SecretStore,
@@ -640,7 +810,7 @@ async def _check_mcp(
 
     try:
         async with httpx.AsyncClient(
-            timeout=3.0, transport=transport, follow_redirects=False
+            timeout=3.0, transport=transport, follow_redirects=False, trust_env=False
         ) as client:
             health = await client.get(f"{base}/healthz")
             if health.status_code != 200:
@@ -651,6 +821,26 @@ async def _check_mcp(
                     summary=f"服务 /healthz 返回异常状态 HTTP {health.status_code}",
                     fix="查看 `let-dot-watch serve` 或容器日志排查启动错误。",
                     details={"server_url": base, "healthz_status": health.status_code},
+                )
+
+            # Port-hijack guard: verify the responder IS this let-dot-watch instance
+            # BEFORE any request carrying ingest.key / mcp.key is sent.
+            identity_problem = verify_healthz_identity(health, settings.data_dir)
+            if identity_problem is not None:
+                return CheckResult(
+                    id="mcp",
+                    layer="mcp",
+                    status="fail",
+                    summary=identity_problem,
+                    fix=(
+                        "端口被其他进程或另一套 let-dot-watch 数据目录占用：请勿强杀未知进程，"
+                        "改用 `--port <PORT>` 或核对 `--data-dir` / LET_DOT_WATCH_DATA_DIR。"
+                    ),
+                    details={
+                        "server_url": base,
+                        "healthz_status": health.status_code,
+                        "port_conflict": True,
+                    },
                 )
 
             unauth = await client.post(f"{base}/mcp/", json=init_body, headers=headers_base)
@@ -708,7 +898,7 @@ async def _check_mcp(
             layer="mcp",
             status="fail" if strict_live else "warn",
             summary=f"本地 let-dot-watch 服务尚未运行或不可达（{base}：{type(exc).__name__}）",
-            fix="先运行 `let-dot-watch serve` 或 `docker compose -f docker/compose.yml up -d`，再执行 `let-dot-watch doctor`。",
+            fix=_server_start_hint(),
             details={"server_url": base, "error": type(exc).__name__},
         )
 
@@ -810,7 +1000,7 @@ async def _check_tunnel(
         layer="mcp",
         status="fail" if strict_live else "warn",
         summary=f"tunnel-client 未启动或不可达（{health.detail}）",
-        fix="启动 `docker compose -f docker/compose.yml --profile dot up -d` 或 `sudo systemctl start let-dot-watch-tunnel.service`。",
+        fix=_tunnel_start_hint(),
         details=details,
     )
 
@@ -826,7 +1016,7 @@ async def _check_events(settings: Settings, store: SecretStore, *, db_ok: bool) 
 
     now = time.time()
     try:
-        async with aiosqlite.connect(f"file:{settings.db_path}?mode=ro", uri=True) as conn:
+        async with aiosqlite.connect(sqlite_readonly_uri(settings.db_path), uri=True) as conn:
             conn.row_factory = aiosqlite.Row
             cur = await conn.execute("SELECT * FROM mcp_subscriptions;")
             subs = [dict(r) for r in await cur.fetchall()]
@@ -952,7 +1142,7 @@ async def _check_runtime(settings: Settings, *, db_ok: bool) -> CheckResult:
     cache_bytes = 0
     if db_ok:
         try:
-            async with aiosqlite.connect(f"file:{settings.db_path}?mode=ro", uri=True) as conn:
+            async with aiosqlite.connect(sqlite_readonly_uri(settings.db_path), uri=True) as conn:
                 cur = await conn.execute("SELECT COALESCE(SUM(size_bytes), 0) FROM assets;")
                 row = await cur.fetchone()
                 await cur.close()
@@ -1057,14 +1247,24 @@ async def run_doctor(
     checks.append(await _check_events(settings, store, db_ok=db_ok))
     checks.append(await _check_runtime(settings, db_ok=db_ok))
 
-    return DoctorReport(checks=tuple(checks), hardware_note=HARDWARE_NOTE)
+    return DoctorReport(
+        checks=tuple(checks),
+        hardware_note=HARDWARE_NOTE,
+        platform=host_os_name(),
+        data_dir=str(settings.data_dir),
+        strict_live=strict_live,
+    )
 
 
 __all__ = [
     "HARDWARE_NOTE",
+    "LOCAL_CORE_CHECKS",
     "REQUIRED_TABLES",
     "CheckResult",
     "CheckStatus",
     "DoctorReport",
+    "check_healthz_payload",
+    "host_os_name",
     "run_doctor",
+    "verify_healthz_identity",
 ]

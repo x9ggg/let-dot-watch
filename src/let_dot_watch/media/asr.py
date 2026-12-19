@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from let_dot_watch.config import Settings
 from let_dot_watch.media.audio import (
     PCM_SAMPLE_RATE,
     FileMetaLike,
@@ -24,7 +25,7 @@ from let_dot_watch.media.audio import (
 from let_dot_watch.media.subtitles import TranscriptSegment, clean_subtitle_text
 
 DEFAULT_N100_THREADS = 3
-DEFAULT_MODEL_DIR = Path("/data/models/sensevoice")
+DEFAULT_MODEL_DIR = Settings().effective_asr_model_dir
 
 
 class ASRError(RuntimeError):
@@ -125,11 +126,13 @@ class SenseVoiceASRBackend:
     ) -> None:
         if num_threads <= 0:
             raise ValueError(f"num_threads must be positive, got {num_threads}")
-        resolved_dir = (
-            Path(model_dir)
-            if model_dir is not None
-            else Path(os.environ.get("LET_DOT_WATCH_ASR_MODEL_DIR", os.fspath(DEFAULT_MODEL_DIR)))
-        )
+        if model_dir is not None:
+            resolved_dir = Path(model_dir)
+        else:
+            env_model_dir = os.environ.get("LET_DOT_WATCH_ASR_MODEL_DIR", "").strip()
+            resolved_dir = (
+                Path(env_model_dir) if env_model_dir else Settings().effective_asr_model_dir
+            )
         self.model_dir = resolved_dir
         self.model_filename = model_filename
         self.tokens_filename = tokens_filename
@@ -147,25 +150,54 @@ class SenseVoiceASRBackend:
         tokens_path = self.model_dir / self.tokens_filename
         return model_path, tokens_path
 
+    def verify_model_files(self) -> tuple[bool, str]:
+        """Verify SenseVoice model and tokens files exist, are non-zero, and are readable."""
+        model_path, tokens_path = self._resolve_model_files()
+        for label, path in (("model", model_path), ("tokens", tokens_path)):
+            if not path.is_file():
+                return (
+                    False,
+                    f"SenseVoice {label} file missing at {path} (dir: {self.model_dir}).",
+                )
+            try:
+                st = path.stat()
+            except OSError as exc:
+                return (
+                    False,
+                    f"SenseVoice {label} file stat failed at {path}: {exc}",
+                )
+            if st.st_size <= 0:
+                return (
+                    False,
+                    f"SenseVoice {label} file is empty (0 bytes) at {path}.",
+                )
+            try:
+                with path.open("rb") as fh:
+                    head = fh.read(1)
+            except OSError as exc:
+                return (
+                    False,
+                    f"SenseVoice {label} file is not readable at {path}: {exc}",
+                )
+            if not head:
+                return (
+                    False,
+                    f"SenseVoice {label} file could not be read (0 bytes) at {path}.",
+                )
+        return True, f"verified ({model_path.name}, {tokens_path.name})"
+
     def check_availability(self) -> tuple[bool, str]:
-        """Inspect whether ``sherpa_onnx`` and SenseVoice model files are present."""
+        """Inspect whether ``sherpa_onnx`` and SenseVoice model files are present and readable."""
         if importlib.util.find_spec("sherpa_onnx") is None:
             return (
                 False,
                 "sherpa-onnx is not installed (install with `uv sync --extra asr`).",
             )
 
-        model_path, tokens_path = self._resolve_model_files()
-        if not model_path.is_file():
-            return (
-                False,
-                f"SenseVoice model file missing at {model_path} (dir: {self.model_dir}).",
-            )
-        if not tokens_path.is_file():
-            return (
-                False,
-                f"SenseVoice tokens file missing at {tokens_path} (dir: {self.model_dir}).",
-            )
+        files_ok, detail = self.verify_model_files()
+        if not files_ok:
+            return False, detail
+        model_path, _ = self._resolve_model_files()
         return True, f"ready ({model_path.name}, threads={self.num_threads})"
 
     def is_ready(self) -> bool:
@@ -185,12 +217,10 @@ class SenseVoiceASRBackend:
                     "sherpa-onnx is not installed; install optional extra `let-dot-watch[asr]`."
                 ) from exc
 
+            files_ok, detail = self.verify_model_files()
+            if not files_ok:
+                raise ASRUnavailableError(detail)
             model_path, tokens_path = self._resolve_model_files()
-            if not model_path.is_file() or not tokens_path.is_file():
-                raise ASRUnavailableError(
-                    f"SenseVoice model files missing under {self.model_dir} "
-                    f"(expected {self.model_filename} and {self.tokens_filename})."
-                )
 
             recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                 model=os.fspath(model_path),

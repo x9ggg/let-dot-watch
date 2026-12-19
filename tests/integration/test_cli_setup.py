@@ -9,6 +9,7 @@ import os
 import stat
 import tarfile
 import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -39,11 +40,14 @@ from let_dot_watch.setup.systemd import (
     write_units,
 )
 from let_dot_watch.setup.tunnel import (
+    NATIVE_CHECKSUMS_ASSET,
     TUNNEL_ENV_FILENAME,
     TUNNEL_IMAGE,
+    TUNNEL_VERSION,
     TunnelInstallError,
     dot_prompt_is_complete,
     install_native_binary,
+    native_asset_name,
     probe_tunnel_health,
     render_dot_prompt,
     sha256_bytes,
@@ -70,7 +74,10 @@ def test_dot_prompt_template_completeness_without_scoring() -> None:
         assert tool in prompt
     assert "不可信数据" in prompt and "绝不执行" in prompt
     assert "零信息缩水是硬约束" in prompt
-    assert "ChatGPT Pro 式高信息密度深度分析排版" in prompt
+    assert "ChatGPT Chat 模式" in prompt
+    assert "一段只讲一件事" in prompt
+    assert "段间空一行" in prompt
+    assert "不要堆括号、方括号或毫秒小数" in prompt
     assert "不打分" in prompt
     assert "分布式系统、AI Agent 工程" in prompt
     # Scoring rubric completely removed
@@ -107,37 +114,72 @@ async def test_probe_tunnel_health_states() -> None:
     assert not res_down.ok and res_down.status == "down"
 
 
+def _make_release_zip(binary_name: str, payload: bytes) -> bytes:
+    """Build an official-layout tunnel-client release ZIP (binary + LICENSE/NOTICE + extras)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        info = zipfile.ZipInfo(binary_name)
+        info.external_attr = (stat.S_IFREG | 0o755) << 16
+        zf.writestr(info, payload)
+        zf.writestr("LICENSE", b"Apache-2.0")
+        zf.writestr("NOTICE", b"OpenAI tunnel-client NOTICE")
+        zf.writestr("cloudflared-manifest.json", b"{}")
+    return buf.getvalue()
+
+
 def test_native_tunnel_binary_checksum_verification(tmp_path: Path) -> None:
+    """Real v0.0.23 contract: `<asset>.zip` + `SHA256SUMS.txt`, verified before extraction."""
     payload = b"#!/bin/sh\necho fake-tunnel-client\n"
-    digest = sha256_bytes(payload)
-    checksums = f"{digest}  tunnel-client-linux-amd64\n"
+    zip_bytes = _make_release_zip("tunnel-client", payload)
+    asset = native_asset_name("amd64", os_name="linux")
+    assert asset == f"tunnel-client-{TUNNEL_VERSION}-linux-amd64.zip"
+    checksums = f"{sha256_bytes(zip_bytes)}  {asset}\n"
+    seen_paths: list[str] = []
 
     def _ok_handler(req: httpx.Request) -> httpx.Response:
-        if req.url.path.endswith("checksums.txt"):
+        seen_paths.append(req.url.path)
+        if req.url.path.endswith(f"/{TUNNEL_VERSION}/{NATIVE_CHECKSUMS_ASSET}"):
             return httpx.Response(200, text=checksums)
-        if req.url.path.endswith("tunnel-client-linux-amd64"):
-            return httpx.Response(200, content=payload)
+        if req.url.path.endswith(f"/{TUNNEL_VERSION}/{asset}"):
+            return httpx.Response(200, content=zip_bytes)
         return httpx.Response(404)
 
     with httpx.Client(transport=httpx.MockTransport(_ok_handler)) as client:
-        dest = install_native_binary(tmp_path / "bin", arch="amd64", client=client)
+        dest = install_native_binary(
+            tmp_path / "bin",
+            arch="amd64",
+            os_name="linux",
+            use_remote_checksums=True,
+            client=client,
+        )
+    assert dest == tmp_path / "bin" / TUNNEL_VERSION / "tunnel-client"
     assert dest.is_file()
     assert dest.read_bytes() == payload
-    assert stat.S_IMODE(dest.stat().st_mode) == 0o755
+    assert any(p.endswith(NATIVE_CHECKSUMS_ASSET) for p in seen_paths)
+    assert not (tmp_path / "bin" / TUNNEL_VERSION / "cloudflared-manifest.json").exists()
+    if os.name == "posix":
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o755
 
-    # Tampered payload must fail checksum and leave no binary behind
+    # Tampered ZIP must fail checksum and leave no binary behind
     def _bad_handler(req: httpx.Request) -> httpx.Response:
-        if req.url.path.endswith("checksums.txt"):
+        if req.url.path.endswith(NATIVE_CHECKSUMS_ASSET):
             return httpx.Response(200, text=checksums)
-        return httpx.Response(200, content=b"tampered-binary")
+        return httpx.Response(200, content=_make_release_zip("tunnel-client", b"tampered"))
 
     bad_dir = tmp_path / "bad_bin"
     with (
         httpx.Client(transport=httpx.MockTransport(_bad_handler)) as client,
         pytest.raises(TunnelInstallError, match="sha256"),
     ):
-        install_native_binary(bad_dir, arch="amd64", client=client)
+        install_native_binary(
+            bad_dir,
+            arch="amd64",
+            os_name="linux",
+            use_remote_checksums=True,
+            client=client,
+        )
     assert not (bad_dir / "tunnel-client").exists()
+    assert not (bad_dir / TUNNEL_VERSION / "tunnel-client").exists()
 
 
 # --------------------------------------------------------------------------------------
@@ -383,29 +425,45 @@ def test_cli_doctor_json_pass_and_critical_failures(tmp_path: Path) -> None:
     assert ok_by_id["ffmpeg"]["status"] == "pass"
     expected_asr_dir = str(Settings(data_dir=data_dir).effective_asr_model_dir)
     assert ok_by_id["asr"]["details"]["model_dir"] == expected_asr_dir
-    assert expected_asr_dir.endswith("/models/sensevoice")
+    assert Path(expected_asr_dir).parts[-2:] == ("models", "sensevoice")
     if ok_by_id["asr"].get("fix"):
         assert expected_asr_dir in ok_by_id["asr"]["fix"]
         assert "let-dot-watch download-model" in ok_by_id["asr"]["fix"]
     for plat in SUPPORTED_PLATFORMS:
         assert f"platform.{plat}" in ok_by_id
 
-    # 3) Break secrets permissions -> critical fail
+    # 3) Break secrets permissions -> critical fail (POSIX mode bits / Windows NTFS DACL)
     mcp_path = data_dir / "secrets" / "mcp.key"
-    os.chmod(mcp_path, 0o644)
+    if os.name == "nt":
+        import subprocess
+
+        subprocess.run(
+            ["icacls", str(mcp_path), "/grant", "*S-1-1-0:R"],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        os.chmod(mcp_path, 0o644)
     res_perm = runner.invoke(
         cli_app, ["doctor", "--json", "--offline", "--data-dir", str(data_dir)]
     )
     assert res_perm.exit_code == 1
     perm_by_id = {c["id"]: c for c in json.loads(res_perm.output)["checks"]}
     assert perm_by_id["secrets"]["status"] == "fail"
-    os.chmod(mcp_path, 0o600)
+    issues = perm_by_id["secrets"]["details"]["permission_issues"]
+    assert any(i["name"] == "mcp.key" for i in issues)
+    if os.name == "nt":
+        assert all(i["mechanism"] == "windows_dacl" for i in issues)
+        assert "let-dot-watch setup" in perm_by_id["secrets"]["fix"]
+    else:
+        assert all(i["mechanism"] == "posix_mode" for i in issues)
+        assert "chmod 0600" in perm_by_id["secrets"]["fix"]
+    SecretStore(data_dir / "secrets").ensure_keys()  # restores 0600 / private DACL
 
     # 4) Violate mcp.key != ingest.key isolation -> critical fail
     ingest_path = data_dir / "secrets" / "ingest.key"
-    orig_ingest = ingest_path.read_text(encoding="utf-8")
-    ingest_path.write_text(mcp_path.read_text(encoding="utf-8"), encoding="utf-8")
-    os.chmod(ingest_path, 0o600)
+    orig_ingest = ingest_path.read_bytes()
+    ingest_path.write_bytes(mcp_path.read_bytes())
     res_iso = runner.invoke(
         cli_app, ["doctor", "--json", "--offline", "--data-dir", str(data_dir)]
     )
@@ -413,8 +471,7 @@ def test_cli_doctor_json_pass_and_critical_failures(tmp_path: Path) -> None:
     iso_by_id = {c["id"]: c for c in json.loads(res_iso.output)["checks"]}
     assert iso_by_id["secrets"]["status"] == "fail"
     assert "隔离" in iso_by_id["secrets"]["summary"]
-    ingest_path.write_text(orig_ingest, encoding="utf-8")
-    os.chmod(ingest_path, 0o600)
+    ingest_path.write_bytes(orig_ingest)
 
 
 async def test_doctor_youtube_wl_rejected_and_testing_7day_warning(tmp_path: Path) -> None:
@@ -688,6 +745,28 @@ def test_cli_serve_invokes_single_worker_uvicorn(
     assert captured["kwargs"]["host"] == "127.0.0.1"
     assert captured["kwargs"]["port"] == 8123
     assert captured["kwargs"]["workers"] == 1
+    # Login token query strings must never reach Uvicorn access logs.
+    assert captured["kwargs"]["access_log"] is False
+
+
+def test_cli_serve_honors_env_host_and_port_when_flags_omitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import uvicorn
+
+    captured: dict[str, Any] = {}
+
+    def _fake_run(asgi_app: Any, **kwargs: Any) -> None:
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(uvicorn, "run", _fake_run)
+    monkeypatch.setenv("LET_DOT_WATCH_HOST", "0.0.0.0")
+    monkeypatch.setenv("LET_DOT_WATCH_PORT", "8456")
+    res = runner.invoke(cli_app, ["serve", "--data-dir", str(tmp_path)])
+    assert res.exit_code == 0, res.output
+    assert captured["kwargs"]["host"] == "0.0.0.0"
+    assert captured["kwargs"]["port"] == 8456
+    assert captured["kwargs"]["access_log"] is False
 
 
 def test_cli_live_http_ingest_and_login_paths(

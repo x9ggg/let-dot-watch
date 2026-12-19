@@ -398,7 +398,11 @@ class AuthManager:
             if self._browser_factory is not None:
                 browser = self._browser_factory(bplat, profile_dir)
             else:
-                browser = EphemeralBrowserSession(platform=bplat, profile_dir=profile_dir)
+                browser = EphemeralBrowserSession(
+                    platform=bplat,
+                    profile_dir=profile_dir,
+                    browser_mode=getattr(self._settings, "browser_mode", "auto"),
+                )
             await browser.start()
             session.browser = browser
             session.message = "请在画面中扫码登录（如弹出滑块验证可直接按住拖动）"
@@ -806,11 +810,12 @@ pollStatus();
         if not code or not state:
             raise HTTPException(status_code=400, detail="Missing OAuth code or state parameter")
         await manager.complete_youtube_oauth(session, code=code, state=state)
+        secrets_dir_escaped = html.escape(str(manager._settings.secrets_dir))
         return HTMLResponse(
             "<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
             "<body style='font-family:sans-serif;background:#0f172a;color:#86efac;padding:32px;'>"
             "<h2>YouTube OAuth 授权成功！</h2>"
-            "<p>Refresh Token 已使用 AES-256-GCM 加密保存至 /data/secrets/auth_youtube.enc（0600），临时会话已销毁。</p>"
+            f"<p>Refresh Token 已使用 AES-256-GCM 加密保存至本地加密凭据目录（<code>{secrets_dir_escaped}</code>），临时会话已销毁。</p>"
             "</body></html>"
         )
 

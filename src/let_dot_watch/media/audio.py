@@ -22,6 +22,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from let_dot_watch.platforms.security import (
+    open_nofollow_readonly as _platform_open_nofollow_readonly,
+)
+
 _REMOTE_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 _IO_CHUNK_BYTES = 65536
 PCM_SAMPLE_RATE = 16000
@@ -113,13 +117,60 @@ def reject_remote_url(path: str | Path) -> None:
 
 def _open_nofollow_readonly(path: str | Path) -> int:
     reject_remote_url(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    raw_path = os.fspath(path)
+    if sys.platform == "win32" or os.name != "nt":
+        # Native platforms: delegate to the shared primitive which uses atomic
+        # ``O_NOFOLLOW`` on POSIX and ``CreateFileW`` + ``FILE_FLAG_OPEN_REPARSE_POINT``
+        # handle validation on Windows (no lstat/open race window).
+        try:
+            return _platform_open_nofollow_readonly(Path(raw_path))
+        except OSError as exc:
+            toctou_errnos = {errno.ELOOP, errno.EMLINK}
+            if sys.platform == "win32":
+                toctou_errnos.add(errno.EINVAL)
+            if exc.errno in toctou_errnos:
+                raise TOCTOUError(
+                    f"Symlink, reparse point, or non-regular file refused during "
+                    f"anti-TOCTOU open: {path!r}"
+                ) from exc
+            raise
+    # Defensive fallback for emulated ``os.name == "nt"`` environments without Win32 APIs.
+    if os.name == "nt":
+        lst = os.lstat(raw_path)
+        if stat.S_ISLNK(lst.st_mode) or getattr(lst, "st_reparse_tag", 0) != 0:
+            raise TOCTOUError(f"Symlink or reparse point refused during anti-TOCTOU open: {path!r}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        return os.open(os.fspath(path), flags)
+        fd = os.open(raw_path, flags)
     except OSError as exc:
         if exc.errno in {errno.ELOOP, errno.EMLINK}:
             raise TOCTOUError(f"Symlink refused during anti-TOCTOU open: {path!r}") from exc
         raise
+    if os.name == "nt":
+        try:
+            lst_after = os.lstat(raw_path)
+            if stat.S_ISLNK(lst_after.st_mode) or getattr(lst_after, "st_reparse_tag", 0) != 0:
+                raise TOCTOUError(
+                    f"Symlink or reparse point detected during anti-TOCTOU open: {path!r}"
+                )
+            st_fd = os.fstat(fd)
+            after_dev = getattr(lst_after, "st_dev", None)
+            after_ino = getattr(lst_after, "st_ino", None)
+            if (
+                after_dev is not None
+                and after_ino is not None
+                and (st_fd.st_dev != after_dev or st_fd.st_ino != after_ino)
+            ):
+                raise TOCTOUError(f"Path swap detected during anti-TOCTOU open: {path!r}")
+        except BaseException:
+            os.close(fd)
+            raise
+    return fd
 
 
 def _hash_fd_from_start(fd: int) -> tuple[str, int]:
@@ -251,24 +302,148 @@ def verified_media_fd(
 
 
 def find_ffmpeg(explicit: str | Path | None = None) -> str:
-    """Locate an executable ``ffmpeg`` binary."""
+    """Locate an executable ``ffmpeg`` binary across macOS, Windows, and Linux."""
     candidates: list[str] = []
     if explicit is not None:
         candidates.append(os.fspath(explicit))
-    env_bin = os.environ.get("LET_DOT_WATCH_FFMPEG_BIN")
+    env_bin = os.environ.get("LET_DOT_WATCH_FFMPEG_BIN", "").strip()
     if env_bin:
         candidates.append(env_bin)
     which_bin = shutil.which("ffmpeg")
     if which_bin:
         candidates.append(which_bin)
-    candidates.extend(["/opt/homebrew/bin/ffmpeg", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"])
+
+    is_windows = os.name == "nt" or sys.platform == "win32"
+    if is_windows:
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        winget_base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+        candidates.extend(
+            [
+                os.fspath(winget_base / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe"),
+                os.fspath(Path.home() / "scoop" / "shims" / "ffmpeg.exe"),
+                os.fspath(Path("C:/ProgramData/chocolatey/bin/ffmpeg.exe")),
+                os.fspath(Path("C:/ffmpeg/bin/ffmpeg.exe")),
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                "/opt/homebrew/bin/ffmpeg",
+                "/usr/bin/ffmpeg",
+                "/usr/local/bin/ffmpeg",
+            ]
+        )
 
     for candidate in candidates:
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        if os.path.isfile(candidate) and (is_windows or os.access(candidate, os.X_OK)):
             return candidate
     raise FFmpegUnavailableError(
-        "FFmpeg binary not found on PATH or standard locations (/opt/homebrew/bin/ffmpeg)."
+        "FFmpeg binary not found on PATH or standard locations. "
+        "Install FFmpeg: macOS `brew install ffmpeg`, "
+        "Windows `winget install -e --id Gyan.FFmpeg`, "
+        "Linux `sudo apt-get install -y ffmpeg`."
     )
+
+
+def _parse_fd_protocol_support(protocols_output: str) -> bool:
+    section: str | None = None
+    for raw_line in protocols_output.splitlines():
+        stripped = raw_line.strip().lower()
+        if not stripped:
+            continue
+        if stripped.endswith(":"):
+            if stripped.startswith("input"):
+                section = "input"
+            elif stripped.startswith("output"):
+                section = "output"
+            continue
+        if section == "input" and stripped == "fd":
+            return True
+    return False
+
+
+def probe_ffmpeg_capabilities(ffmpeg_path: str | Path | None = None) -> dict[str, Any]:
+    """Probe local FFmpeg availability, version string, and input ``fd:`` protocol support."""
+    try:
+        ffmpeg_bin = find_ffmpeg(ffmpeg_path)
+    except FFmpegUnavailableError as exc:
+        return {
+            "available": False,
+            "path": None,
+            "version": None,
+            "supports_fd_protocol": False,
+            "error": str(exc),
+        }
+
+    try:
+        ver_proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "available": False,
+            "path": ffmpeg_bin,
+            "version": None,
+            "supports_fd_protocol": False,
+            "error": str(exc),
+        }
+
+    if ver_proc.returncode != 0:
+        err = (
+            ver_proc.stderr or ver_proc.stdout or f"ffmpeg -version exited with {ver_proc.returncode}"
+        ).strip()
+        return {
+            "available": False,
+            "path": ffmpeg_bin,
+            "version": None,
+            "supports_fd_protocol": False,
+            "error": err,
+        }
+
+    first_line = next((ln.strip() for ln in ver_proc.stdout.splitlines() if ln.strip()), "")
+    version: str | None = None
+    if first_line:
+        ver_match = re.match(r"^ffmpeg\s+version\s+(\S+)", first_line, re.IGNORECASE)
+        version = ver_match.group(1) if ver_match else first_line
+
+    supports_fd = False
+    proto_error: str | None = None
+    try:
+        proto_proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-protocols"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+            check=False,
+        )
+        if proto_proc.returncode == 0:
+            supports_fd = _parse_fd_protocol_support(proto_proc.stdout)
+        else:
+            proto_error = (
+                proto_proc.stderr
+                or proto_proc.stdout
+                or f"ffmpeg -protocols exited with {proto_proc.returncode}"
+            ).strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        proto_error = str(exc)
+
+    return {
+        "available": True,
+        "path": ffmpeg_bin,
+        "version": version,
+        "supports_fd_protocol": supports_fd,
+        "error": proto_error,
+    }
 
 
 def _stream_fd_to_ffmpeg(
@@ -296,6 +471,7 @@ def _stream_fd_to_ffmpeg(
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
     feed_error: list[BaseException] = []
+    stop_feed = threading.Event()
     hasher = hashlib.sha256()
     bytes_sent = 0
 
@@ -306,14 +482,17 @@ def _stream_fd_to_ffmpeg(
                 if not data:
                     break
                 bucket.append(data)
+        except (OSError, ValueError):
+            pass
         finally:
-            stream.close()
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
 
     def _feed_stdin() -> None:
         nonlocal bytes_sent
         pipe_open = True
         try:
-            while True:
+            while not stop_feed.is_set():
                 data = os.read(fd, _IO_CHUNK_BYTES)
                 if not data:
                     break
@@ -322,16 +501,58 @@ def _stream_fd_to_ffmpeg(
                 if pipe_open:
                     try:
                         proc_stdin.write(data)
-                    except BrokenPipeError:
+                    except (BrokenPipeError, OSError, ValueError):
                         # FFmpeg exited early (e.g. -frames:v 1 finished decoding); keep draining
-                        # fd into hasher/bytes_sent so integrity verification still completes.
+                        # fd into hasher/bytes_sent unless aborted so integrity verification completes.
                         pipe_open = False
-            with contextlib.suppress(BrokenPipeError, OSError):
-                proc_stdin.close()
         except BaseException as exc:  # pragma: no cover - defensive pipe cleanup
-            feed_error.append(exc)
-            with contextlib.suppress(OSError):
+            if not stop_feed.is_set():
+                feed_error.append(exc)
+        finally:
+            with contextlib.suppress(BrokenPipeError, OSError, ValueError):
                 proc_stdin.close()
+
+    def _cleanup_pipes_and_join(*, abort_feed: bool) -> None:
+        if abort_feed:
+            stop_feed.set()
+            t_in.join(timeout=1.0)
+            if t_in.is_alive():
+                with contextlib.suppress(OSError, ValueError):
+                    proc_stdin.close()
+                t_in.join()
+            with contextlib.suppress(OSError, ValueError):
+                proc_stdin.close()
+            t_out.join(timeout=1.0)
+            if t_out.is_alive():
+                with contextlib.suppress(OSError, ValueError):
+                    proc_stdout.close()
+                t_out.join(timeout=2.0)
+            t_err.join(timeout=1.0)
+            if t_err.is_alive():
+                with contextlib.suppress(OSError, ValueError):
+                    proc_stderr.close()
+                t_err.join(timeout=2.0)
+        else:
+            # Always wait for _feed_stdin to finish reading fd before returning so
+            # the caller never closes/reuses fd while the worker thread still touches it.
+            t_in.join()
+            t_out.join(timeout=5.0)
+            if t_out.is_alive():
+                with contextlib.suppress(OSError, ValueError):
+                    proc_stdout.close()
+                t_out.join(timeout=2.0)
+            t_err.join(timeout=5.0)
+            if t_err.is_alive():
+                with contextlib.suppress(OSError, ValueError):
+                    proc_stderr.close()
+                t_err.join(timeout=2.0)
+
+        with contextlib.suppress(OSError, ValueError):
+            proc_stdin.close()
+        with contextlib.suppress(OSError, ValueError):
+            proc_stdout.close()
+        with contextlib.suppress(OSError, ValueError):
+            proc_stderr.close()
 
     t_out = threading.Thread(target=_read_pipe, args=(proc_stdout, stdout_chunks), daemon=True)
     t_err = threading.Thread(target=_read_pipe, args=(proc_stderr, stderr_chunks), daemon=True)
@@ -343,16 +564,23 @@ def _stream_fd_to_ffmpeg(
     try:
         returncode = proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired as exc:
-        proc.kill()
-        proc.wait()
-        t_in.join(timeout=2.0)
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
+        stop_feed.set()
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(OSError):
+            proc.wait()
+        _cleanup_pipes_and_join(abort_feed=True)
         raise FFmpegError(f"FFmpeg timed out after {timeout_sec}s") from exc
+    except BaseException:
+        stop_feed.set()
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(OSError):
+            proc.wait()
+        _cleanup_pipes_and_join(abort_feed=True)
+        raise
 
-    t_in.join(timeout=5.0)
-    t_out.join(timeout=5.0)
-    t_err.join(timeout=5.0)
+    _cleanup_pipes_and_join(abort_feed=(returncode != 0))
 
     if feed_error:
         raise feed_error[0]
@@ -437,7 +665,8 @@ def _run_ffmpeg_on_verified_fd(
 
     stderr_lower = proc.stderr.decode("utf-8", errors="replace").lower()
     if (
-        proc.returncode != 0
+        os.name == "posix"
+        and proc.returncode != 0
         and ("unrecognized option 'fd'" in stderr_lower or "protocol not found" in stderr_lower)
         and os.path.exists(f"/dev/fd/{fd}")
     ):
@@ -548,9 +777,9 @@ def decode_verified_audio_to_pcm_f32le(
             )
             if fb_rc == 0 and (len(fb_stdout) > 0 or rc != 0):
                 stdout, stderr, rc = fb_stdout, fb_stderr, fb_rc
-            elif rc != 0:
+            elif fb_rc != 0 or rc != 0:
                 stderr = fb_stderr or stderr
-                rc = fb_rc
+                rc = fb_rc if fb_rc != 0 else 1
 
         if rc != 0:
             err_msg = stderr.decode("utf-8", errors="replace").strip()

@@ -13,6 +13,7 @@ Covers historical bugs and invariants (SPEC §7 & §8):
 from __future__ import annotations
 
 import asyncio
+import os
 import stat
 import tempfile
 from pathlib import Path
@@ -535,11 +536,15 @@ def test_secret_store_0600_isolation_and_redaction(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         store.save_platform_auth("../etc", {"bad": True})
 
-    # Verify strict 0700 dir & 0600 file modes
+    # Verify strict private permissions (0700/0600 on POSIX, protected NTFS DACL on Windows)
     checks = store.check_permissions()
     assert len(checks) >= 6
     assert all(c.ok for c in checks)
-    assert stat.S_IMODE(auth_path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(auth_path.stat().st_mode) == 0o600
+    else:
+        auth_checks = [c for c in checks if c.path == auth_path]
+        assert len(auth_checks) == 1 and auth_checks[0].ok
 
     # Log redaction scrubs keys
     redacted = redact_secrets(

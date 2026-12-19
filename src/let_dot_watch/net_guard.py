@@ -34,6 +34,15 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
+from let_dot_watch.platforms.security import (
+    OPEN_BINARY_FLAG,
+    atomic_write_private,
+    open_nofollow_readonly,
+    replace_atomic,
+    safe_chmod,
+    safe_fchmod,
+)
+
 # --------------------------------------------------------------------------
 # Exceptions
 # --------------------------------------------------------------------------
@@ -1047,11 +1056,17 @@ async def download_with_range_resume(
     timeout: float = 30.0,
 ) -> DownloadResult:
     """Download an SSRF-validated media stream with byte cap, Akamai Range resume, and atomic commit."""
+    current_url = validate_outbound_url(url, allowed_domains=allowed_domains)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.parent / f".{dest_path.name}.{secrets.token_hex(8)}.part"
-    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | os.O_EXCL
+        | OPEN_BINARY_FLAG
+        | int(getattr(os, "O_NOFOLLOW", 0))
+        | int(getattr(os, "O_CLOEXEC", 0))
+    )
     fd = os.open(tmp_path, flags, 0o600)
 
     client = PinnedAsyncClient(
@@ -1065,7 +1080,6 @@ async def download_with_range_resume(
     bytes_written = 0
     expected_total: int | None = None
     resumes = 0
-    current_url = validate_outbound_url(url, allowed_domains=allowed_domains)
     base_headers = dict(headers or {})
 
     try:
@@ -1190,10 +1204,11 @@ async def download_with_range_resume(
 
         os.fsync(fd)
         st = os.fstat(fd)
-        os.fchmod(fd, 0o600)
+        safe_fchmod(fd, 0o600)
         os.close(fd)
         fd = -1
-        os.replace(tmp_path, dest_path)
+        replace_atomic(tmp_path, dest_path)
+        safe_chmod(dest_path, 0o600)
         return DownloadResult(
             path=dest_path,
             size_bytes=bytes_written,
@@ -1203,10 +1218,12 @@ async def download_with_range_resume(
             dev=st.st_dev,
             ino=st.st_ino,
         )
-    except Exception:
-        if fd >= 0:
-            os.close(fd)
-        tmp_path.unlink(missing_ok=True)
+    except BaseException:
+        try:
+            if fd >= 0:
+                os.close(fd)
+        finally:
+            tmp_path.unlink(missing_ok=True)
         raise
     finally:
         await client.aclose()
@@ -1226,34 +1243,12 @@ class VerifiedFileMeta:
 
 
 def write_bytes_atomic(path: Path, data: bytes, *, mode: int = 0o600) -> VerifiedFileMeta:
-    """Atomically write ``data`` to ``path`` via ``O_CREAT|O_EXCL|O_NOFOLLOW`` + ``os.replace``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(tmp_path, flags, mode)
-    try:
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise OSError("short write in write_bytes_atomic")
-            written += n
-        os.fsync(fd)
-        os.fchmod(fd, mode)
-        st = os.fstat(fd)
-    except Exception:
-        os.close(fd)
-        tmp_path.unlink(missing_ok=True)
-        raise
-    os.close(fd)
-    os.replace(tmp_path, path)
+    """Atomically write ``data`` to ``path`` via ``O_CREAT|O_EXCL|O_NOFOLLOW`` + atomic replace."""
+    dev, ino, size = atomic_write_private(path, data, mode=mode)
     return VerifiedFileMeta(
-        dev=st.st_dev,
-        ino=st.st_ino,
-        size=st.st_size,
+        dev=dev,
+        ino=ino,
+        size=size,
         sha256=hashlib.sha256(data).hexdigest(),
     )
 
@@ -1272,11 +1267,8 @@ def open_verified_readonly(
     Eliminates TOCTOU symlink or inode-swap attacks before feeding media bytes to FFmpeg.
     Caller owns closing the returned file descriptor.
     """
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
     try:
-        fd = os.open(path, flags)
+        fd = open_nofollow_readonly(path)
     except OSError as exc:
         raise FileVerificationError(f"Failed to open {path} safely: {exc}") from None
 
@@ -1322,7 +1314,7 @@ def open_verified_readonly(
 
         os.lseek(fd, 0, os.SEEK_SET)
         return fd, VerifiedFileMeta(dev=st.st_dev, ino=st.st_ino, size=total_read, sha256=digest)
-    except Exception:
+    except BaseException:
         os.close(fd)
         raise
 

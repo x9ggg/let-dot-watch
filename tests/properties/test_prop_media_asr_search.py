@@ -258,13 +258,18 @@ def test_prop_anti_toctou_inode_swap_and_mutation(
         with pytest.raises(TOCTOUError):
             open_verified_local_file(target, expected_meta=fresh_meta)
 
-        # Symlink swap must be refused via O_NOFOLLOW.
+        # Symlink swap must be refused via O_NOFOLLOW (and Windows lstat reparse-point check).
         real_other = root / "other.bin"
         real_other.write_bytes(original)
         link_path = root / "symlink.bin"
-        link_path.symlink_to(real_other)
-        with pytest.raises(TOCTOUError):
-            open_verified_local_file(link_path)
+        try:
+            link_path.symlink_to(real_other)
+        except OSError:
+            if os.name != "nt":
+                raise
+        else:
+            with pytest.raises(TOCTOUError):
+                open_verified_local_file(link_path)
 
 
 @pytest.mark.parametrize(
@@ -647,7 +652,8 @@ def test_prop_asr_chunk_merge_monotonic_and_preemption_resume_equivalence(
 
 def test_sensevoice_graceful_degradation_without_models(tmp_path: Path) -> None:
     """SenseVoiceASRBackend aligns DEFAULT_MODEL_DIR with Settings and degrades gracefully."""
-    assert DEFAULT_MODEL_DIR == Settings().effective_asr_model_dir == Path("/data/models/sensevoice")
+    assert Settings().effective_asr_model_dir == DEFAULT_MODEL_DIR
+    assert Settings(data_dir=Path("/data")).effective_asr_model_dir == Path("/data/models/sensevoice")
     backend = SenseVoiceASRBackend(model_dir=tmp_path / "missing-model", num_threads=3)
     assert backend.num_threads == 3
     assert not backend.is_ready()

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any, Literal, cast
@@ -241,10 +242,16 @@ def create_app(
     app.state.poller = poller
     app.state.auth_manager = auth_manager
 
+    instance_id = hashlib.sha256(
+        f"let-dot-watch:{cfg.data_dir.resolve()}".encode()
+    ).hexdigest()[:16]
+
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
         return {
             "status": "ok",
+            "service": "let-dot-watch",
+            "instance_id": instance_id,
             "version": __version__,
             "sqlite_version": db.sqlite_version,
             "journal_mode": db.journal_mode,
