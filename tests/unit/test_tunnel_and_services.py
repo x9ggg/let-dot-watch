@@ -625,8 +625,12 @@ def test_windows_task_xml_and_launcher_ps1_spaces_cjk_and_zero_secrets(tmp_path:
     assert f'"{launcher_script}"' in args_text
 
 
-def test_windows_task_service_manager_lifecycle_mocked_schtasks(tmp_path: Path) -> None:
+def test_windows_task_service_manager_lifecycle_mocked_schtasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     calls: list[list[str]] = []
+    sid = "S-1-5-21-123-456-789-1001"
+    monkeypatch.setattr("let_dot_watch.service.windows_task.windows_current_user_sid", lambda: sid)
 
     def _runner(cmd: Any) -> CommandResult:
         argv = list(cmd)
@@ -651,6 +655,11 @@ def test_windows_task_service_manager_lifecycle_mocked_schtasks(tmp_path: Path) 
     assert len(written) == 4
     assert any(c[:4] == ["schtasks.exe", "/Create", "/TN", SERVER_TASK] for c in calls)
     assert any(c[:4] == ["schtasks.exe", "/Create", "/TN", TUNNEL_TASK] for c in calls)
+    ns = {"t": TASK_XML_NAMESPACE}
+    for task in ("server", "tunnel"):
+        xml = ET.parse(spec.data_dir / "bin" / f"{task}-task.xml")
+        assert xml.findtext("t:Principals/t:Principal/t:UserId", namespaces=ns) == sid
+        assert xml.findtext("t:Triggers/t:LogonTrigger/t:UserId", namespaces=ns) == sid
 
     mgr.start(spec)
     assert ["schtasks.exe", "/Run", "/TN", SERVER_TASK] in calls

@@ -6,6 +6,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Final, Literal
 
+from let_dot_watch.platforms.security import windows_current_user_sid
 from let_dot_watch.service.base import (
     CommandResult,
     CommandRunner,
@@ -266,6 +267,13 @@ class WindowsTaskServiceManager:
 
     def install(self, spec: ServiceSpec) -> list[Path]:
         validate_service_spec(spec)
+        # InteractiveToken needs the same explicit principal on both the task
+        # and its logon trigger. Never fall back to a different account.
+        if self._user_id is None:
+            try:
+                self._user_id = windows_current_user_sid()
+            except OSError as exc:
+                raise ServiceError("无法确定当前用户的 Windows SID，未注册计划任务。") from exc
         spec.effective_log_dir.mkdir(parents=True, exist_ok=True)
         self._bin_dir(spec).mkdir(parents=True, exist_ok=True)
 

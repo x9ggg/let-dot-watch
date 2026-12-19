@@ -326,7 +326,7 @@ if sys.platform == "win32":
             if str_ptr.value:
                 _kernel32.LocalFree(str_ptr)
 
-    def _get_windows_current_user_sid() -> str:
+    def windows_current_user_sid() -> str:
         token_handle = ctypes.c_void_p()
         proc_handle = _kernel32.GetCurrentProcess()
         if not _advapi32.OpenProcessToken(
@@ -361,7 +361,7 @@ if sys.platform == "win32":
     def _build_windows_private_sd(
         *, is_dir: bool
     ) -> tuple[ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]:
-        user_sid = _get_windows_current_user_sid()
+        user_sid = windows_current_user_sid()
         ace_flags = "OICI" if is_dir else ""
         if user_sid == WINDOWS_SYSTEM_SID:
             sddl = f"O:{user_sid}D:P(A;{ace_flags};FA;;;{user_sid})"
@@ -561,7 +561,7 @@ if sys.platform == "win32":
 
             dacl_protected = bool(control.value & _SE_DACL_PROTECTED)
             owner_sid = _sid_ptr_to_string(owner_sid_ptr.value)
-            current_user_sid = _get_windows_current_user_sid()
+            current_user_sid = windows_current_user_sid()
 
             acl_info = _AclSizeInformation()
             if not _advapi32.GetAclInformation(
@@ -669,6 +669,9 @@ if sys.platform == "win32":
 
 else:
     import fcntl
+
+    def windows_current_user_sid() -> str:
+        raise OSError("Windows user identity unavailable on this platform")
 
 
 def safe_chmod(path: Path, mode: int) -> None:
@@ -975,4 +978,5 @@ __all__ = [
     "replace_atomic",
     "safe_chmod",
     "safe_fchmod",
+    "windows_current_user_sid",
 ]
