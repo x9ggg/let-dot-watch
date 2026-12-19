@@ -27,6 +27,7 @@ from let_dot_watch.bootstrap import (
 )
 from let_dot_watch.cli import app as cli_app
 from let_dot_watch.config import SecretStore, Settings
+from let_dot_watch.mcp.tools import TOOL_NAMES
 from let_dot_watch.platforms.paths import compute_instance_id
 from let_dot_watch.service.base import ServiceSpec, ServiceStatus
 from let_dot_watch.setup.doctor import run_doctor
@@ -112,9 +113,9 @@ def fake_http_server() -> Iterator[Callable[[Responder], _FakeServer]]:
         class _Handler(BaseHTTPRequestHandler):
             def _handle(self) -> None:
                 length = int(self.headers.get("content-length", "0") or 0)
-                if length:
-                    self.rfile.read(length)
                 headers = {k.lower(): v for k, v in self.headers.items()}
+                if length:
+                    headers["mcp-method"] = json.loads(self.rfile.read(length))["method"]
                 state.requests.append((self.command, self.path, headers))
                 status, body = responder(self.command, self.path, headers)
                 raw = json.dumps(body).encode("utf-8")
@@ -156,7 +157,23 @@ def _our_instance_responder(data_dir: Path) -> Responder:
         if path.startswith("/mcp"):
             auth = headers.get("authorization", "")
             if auth == f"Bearer {store.get_mcp_key()}":
-                return 200, {"jsonrpc": "2.0", "id": 1, "result": {}}
+                if headers.get("mcp-method") == "tools/list":
+                    return 200, {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {
+                            "tools": [{"name": name} for name in TOOL_NAMES],
+                        },
+                    }
+                return 200, {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "serverInfo": {"name": "test"},
+                    },
+                }
             return 401, {"error": "unauthorized"}
         return 404, {}
 
@@ -223,18 +240,18 @@ def fake_manager(monkeypatch: pytest.MonkeyPatch) -> _FakeServiceManager:
 # --------------------------------------------------------------------------------------
 # 1. bootstrap --json on a path with spaces + CJK: pure JSON, zero leakage, idempotent
 # --------------------------------------------------------------------------------------
-def test_bootstrap_json_spaces_cjk_idempotent_exit_10_then_0(tmp_path: Path) -> None:
+def test_bootstrap_json_spaces_cjk_idempotent_optional_login(tmp_path: Path) -> None:
     data_dir = tmp_path / "测试 用户" / "Application Support" / "let-dot-watch"
 
     res1 = runner.invoke(cli_app, ["bootstrap", *_QUICK_FLAGS, "--data-dir", str(data_dir)])
-    assert res1.exit_code == EXIT_NEEDS_USER_ACTION, res1.output
+    assert res1.exit_code == EXIT_OK, res1.output
     payload1 = json.loads(res1.stdout)  # stdout is exactly ONE JSON document
     assert set(payload1) == _TOP_LEVEL_KEYS
     assert payload1["schema_version"] == 1
-    assert payload1["status"] == "needs_user_action"
+    assert payload1["status"] == "ready"
     assert payload1["local_ready"] is True
     assert payload1["fully_connected"] is False
-    assert payload1["exit_code"] == EXIT_NEEDS_USER_ACTION
+    assert payload1["exit_code"] == EXIT_OK
     assert payload1["data_dir"] == str(data_dir)
     assert payload1["server_url"] == "http://127.0.0.1:8000"
     assert payload1["platform"] in {"darwin", "linux", "windows"}
@@ -257,6 +274,7 @@ def test_bootstrap_json_spaces_cjk_idempotent_exit_10_then_0(tmp_path: Path) -> 
     assert set(by_step["storage_and_keys"]["data"]["keys"].values()) == {"created"}
     codes = [a["code"] for a in payload1["next_actions"]]
     assert codes == ["PLATFORM_LOGIN_OPTIONAL"]
+    assert not payload1["next_actions"][0]["required"]
     assert all(a["actor"] == "user" for a in payload1["next_actions"])
     assert payload1["doctor"]["local_ready"] is True
     assert payload1["doctor"]["data_dir"] == str(data_dir)
@@ -278,7 +296,7 @@ def test_bootstrap_json_spaces_cjk_idempotent_exit_10_then_0(tmp_path: Path) -> 
 
     # 2) Second run is idempotent: identical keys, every key reported as kept.
     res2 = runner.invoke(cli_app, ["bootstrap", *_QUICK_FLAGS, "--data-dir", str(data_dir)])
-    assert res2.exit_code == EXIT_NEEDS_USER_ACTION, res2.output
+    assert res2.exit_code == EXIT_OK, res2.output
     payload2 = json.loads(res2.stdout)
     storage2 = next(s for s in payload2["steps"] if s["name"] == "storage_and_keys")
     assert set(storage2["data"]["keys"].values()) == {"kept"}
@@ -306,6 +324,10 @@ def test_bootstrap_dot_without_credentials_requires_user_action(tmp_path: Path) 
     payload = json.loads(res.stdout)
     codes = [a["code"] for a in payload["next_actions"]]
     assert "DOT_CREDENTIALS_REQUIRED" in codes
+    assert payload["status"] == "needs_user_action"
+    assert "DOT_SUBSCRIPTION_REQUIRED" in codes
+    assert "TUNNEL_NOT_READY" in codes
+    assert next(a for a in payload["next_actions"] if a["code"] == "TUNNEL_NOT_READY")["actor"] == "agent"
     dot_action = next(a for a in payload["next_actions"] if a["code"] == "DOT_CREDENTIALS_REQUIRED")
     assert "let-dot-watch setup --dot" in dot_action["command_or_hint"]
     assert payload["local_ready"] is True
@@ -318,7 +340,7 @@ def test_bootstrap_dot_without_credentials_requires_user_action(tmp_path: Path) 
 def test_bootstrap_exit_40_when_master_key_missing_with_auth_enc(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     first = runner.invoke(cli_app, ["bootstrap", *_QUICK_FLAGS, "--data-dir", str(data_dir)])
-    assert first.exit_code == EXIT_NEEDS_USER_ACTION, first.output
+    assert first.exit_code == EXIT_OK, first.output
 
     store = SecretStore(data_dir / "secrets")
     store.save_platform_auth("bilibili", {"SESSDATA": "fake-session", "bili_jct": "fake"})
@@ -489,6 +511,7 @@ def test_bootstrap_port_conflict_exit_40_and_never_starts_service(
     assert service["status"] == "fail"
     assert "PORT_CONFLICT" in service["detail"]
     assert "PORT_CONFLICT" in [a["code"] for a in payload["next_actions"]]
+    assert "install" not in fake_manager.actions()
     assert "start" not in fake_manager.actions()
     assert "restart" not in fake_manager.actions()
     blob = server.all_header_values()
@@ -522,7 +545,7 @@ def test_bootstrap_full_start_with_mocked_service_and_live_doctor(
             str(data_dir),
         ],
     )
-    assert res.exit_code == EXIT_NEEDS_USER_ACTION, res.output
+    assert res.exit_code == EXIT_OK, res.output
     payload = json.loads(res.stdout)
     service = next(s for s in payload["steps"] if s["name"] == "service")
     assert service["status"] == "ok", service

@@ -627,7 +627,7 @@ async def test_auth_manager_passes_browser_mode_and_escapes_youtube_oauth_path(
         sess = await manager.get_verified_session(link.session_id, link.token)
         oauth = manager.ensure_youtube_oauth(
             sess,
-            callback_url=f"http://testserver/login/{link.session_id}/oauth/callback",
+            callback_url="http://testserver/login/oauth/callback",
         )
         assert oauth is not None
 
@@ -636,7 +636,7 @@ async def test_auth_manager_passes_browser_mode_and_escapes_youtube_oauth_path(
             base_url="http://testserver",
         ) as api_client:
             resp = await api_client.get(
-                f"/login/{link.session_id}/oauth/callback",
+                "/login/oauth/callback",
                 params={"code": "auth-code-123", "state": oauth.state},
             )
             assert resp.status_code == 200

@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 import platform as _platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -24,7 +25,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, TypedDict
 
 import httpx
 
@@ -150,6 +151,14 @@ class BootstrapStep:
         return payload
 
 
+class NextAction(TypedDict):
+    code: str
+    actor: Literal["user", "agent"]
+    required: bool
+    title: str
+    command_or_hint: str
+
+
 @dataclass(slots=True)
 class BootstrapReport:
     """Structured machine-readable result (``bootstrap --json`` stdout document)."""
@@ -163,7 +172,7 @@ class BootstrapReport:
     server_url: str
     steps: list[BootstrapStep]
     doctor: dict[str, Any] | None
-    next_actions: list[dict[str, str]]
+    next_actions: list[NextAction]
     exit_code: int
 
     def to_dict(self) -> dict[str, Any]:
@@ -186,8 +195,41 @@ class BootstrapReport:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
 
 
-def _action(code: str, title: str, command_or_hint: str) -> dict[str, str]:
-    return {"code": code, "actor": "user", "title": title, "command_or_hint": command_or_hint}
+def _action(
+    code: str,
+    title: str,
+    command_or_hint: str,
+    *,
+    actor: Literal["user", "agent"] = "user",
+    required: bool = True,
+) -> NextAction:
+    return {
+        "code": code,
+        "actor": actor,
+        "required": required,
+        "title": title,
+        "command_or_hint": command_or_hint,
+    }
+
+
+def instance_command(
+    settings: Settings,
+    *args: str,
+    windows: bool = False,
+    data_dir: Path | None = None,
+) -> str:
+    """Render a copyable follow-up for the same instance in Bash or PowerShell."""
+    command = ["let-dot-watch", *args, "--data-dir", str(data_dir or settings.data_dir)]
+    if args[0] in {"bootstrap", "setup", "up"}:
+        command.extend(["--host", settings.host, "--port", str(settings.port)])
+    elif args[0] in {"doctor", "login"}:
+        command.extend(["--server-url", server_url_for(settings)])
+    if windows:
+        return " ".join(
+            "'" + arg.replace("'", "''") + "'" if not arg.replace("-", "").isalnum() else arg
+            for arg in command
+        )
+    return shlex.join(command)
 
 
 def _connect_host(host: str) -> str:
@@ -330,14 +372,15 @@ class _Runner:
             updates["host"] = opts.host
         if opts.port is not None:
             updates["port"] = opts.port
-        self.settings = base.model_copy(update=updates) if updates else base
+        updates["data_dir"] = base.data_dir.expanduser().absolute()
+        self.settings = base.model_copy(update=updates)
         self.store = SecretStore(self.settings.secrets_dir)
         self.host_os = opts.platform_override or host_os_name()
         self.arch = _host_arch()
         self.server_url = server_url_for(self.settings)
         self.steps: list[BootstrapStep] = []
         self.failures: list[int] = []
-        self.actions: list[dict[str, str]] = []
+        self.actions: list[NextAction] = []
         self.tunnel_bin: Path | None = None
         self.service_started = False
         self.doctor_report: DoctorReport | None = None
@@ -370,9 +413,28 @@ class _Runner:
     def skip(self, name: str, detail: str) -> None:
         self.record(name, "skipped", detail, time.monotonic())
 
-    def add_action(self, action: dict[str, str]) -> None:
+    def add_action(self, action: NextAction) -> None:
         if all(a["code"] != action["code"] for a in self.actions):
             self.actions.append(action)
+
+    def command(self, *args: str, data_dir: Path | None = None) -> str:
+        return instance_command(
+            self.settings, *args, windows=self.host_os == "windows", data_dir=data_dir
+        )
+
+    def retry_command(self, *, data_dir: Path | None = None) -> str:
+        args = [
+            "bootstrap",
+            "--non-interactive",
+            "--json",
+            "--dot" if self.opts.dot else "--no-dot",
+        ]
+        for name in ("install_model", "install_browser", "install_service", "start"):
+            if not getattr(self.opts, name):
+                args.append("--no-" + name.replace("_", "-"))
+        if self.opts.install_tunnel is not None:
+            args.append("--install-tunnel" if self.opts.install_tunnel else "--no-install-tunnel")
+        return self.command(*args, data_dir=data_dir)
 
     def has_dot_creds(self) -> bool:
         try:
@@ -499,7 +561,14 @@ class _Runner:
                 failure=EXIT_DEP_UNAVAILABLE,
                 data=data,
             )
-            self.add_action(_action("FFMPEG_MISSING", "安装 FFmpeg", hint))
+            self.add_action(
+                _action(
+                    "FFMPEG_MISSING",
+                    "安装 FFmpeg",
+                    hint,
+                    actor="user" if self.host_os == "linux" else "agent",
+                )
+            )
             return
         if not data["supports_fd_protocol"]:
             self.record(
@@ -541,22 +610,31 @@ class _Runner:
                     _action(
                         "MODEL_DOWNLOAD_FAILED",
                         "离线语音模型下载失败",
-                        "配置 HTTPS_PROXY / LET_DOT_WATCH_ASR_MODEL_URL 后运行 "
-                        "`let-dot-watch download-model`，或加 `--no-install-model` 跳过。",
+                        f"检查代理和模型下载地址，再运行 `{self.command('download-model')}`。",
+                        actor="agent",
                     )
                 )
             return
         state = "已存在" if result.already_present else "已下载并通过安全解压"
         data = {"model_dir": str(result.model_dir), "asr_ready": result.asr_ready}
         if result.asr_ready:
-            self.record("asr_model", "ok", f"SenseVoiceSmall 权重{state}，推理引擎就绪", started, data=data)
+            self.record("asr_model", "ok", f"SenseVoiceSmall 权重{state}，运行依赖可用", started, data=data)
         else:
             self.record(
                 "asr_model",
-                "warn",
-                f"SenseVoiceSmall 权重{state}，但运行时未就绪：{result.asr_detail}",
+                "fail",
+                f"SenseVoiceSmall 权重{state}，运行时未就绪：{result.asr_detail}",
                 started,
+                failure=EXIT_DEP_UNAVAILABLE,
                 data=data,
+            )
+            self.add_action(
+                _action(
+                    "ASR_NOT_READY",
+                    "修复离线转写",
+                    "检查 asr 扩展与模型文件，修复依赖后重新自检。",
+                    actor="agent",
+                )
             )
 
     def stage_browser(self) -> None:
@@ -565,45 +643,33 @@ class _Runner:
             return
         started = time.monotonic()
         if importlib.util.find_spec("playwright") is None:
-            self.record(
-                "browser",
-                "warn",
-                "未安装 playwright（login 扩展）；B 站 / YouTube 与分享直达不受影响，"
-                "小红书/抖音扫码需安装 `let-dot-watch[login]`",
-                started,
+            detail = "缺少 playwright，请安装 login 扩展"
+        else:
+            self.log("… [browser] 安装/校验 Playwright Chromium")
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-m", "playwright", "install", "chromium"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=300,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                detail = f"Playwright Chromium 安装失败（{type(exc).__name__}）"
+            else:
+                if proc.returncode == 0:
+                    self.record("browser", "ok", "Playwright Chromium 安装命令成功", started)
+                    return
+                detail = f"Playwright Chromium 安装失败（exit {proc.returncode}）"
+        self.record("browser", "fail", detail, started, failure=EXIT_DEP_UNAVAILABLE)
+        self.add_action(
+            _action(
+                "BROWSER_INSTALL_FAILED",
+                "修复浏览器安装",
+                "检查 login 扩展、网络与 PLAYWRIGHT_DOWNLOAD_HOST，修复后按原参数重试。",
+                actor="agent",
             )
-            return
-        self.log("… [browser] 安装/校验 Playwright Chromium（已安装时自动跳过下载）")
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-m", "playwright", "install", "chromium"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=300,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            self.record(
-                "browser",
-                "warn",
-                f"Playwright Chromium 安装失败（{type(exc).__name__}）；可稍后设置 "
-                "PLAYWRIGHT_DOWNLOAD_HOST 后重试",
-                started,
-            )
-            return
-        if proc.returncode != 0:
-            tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [""]
-            self.record(
-                "browser",
-                "warn",
-                f"Playwright Chromium 安装失败（exit {proc.returncode}）：{tail[0][:200]}",
-                started,
-            )
-            return
-        self.record("browser", "ok", "Playwright Chromium 已就绪", started)
+        )
 
     def stage_tunnel_client(self) -> None:
         wants = self.opts.dot or self.opts.install_tunnel is True
@@ -627,8 +693,8 @@ class _Runner:
                 _action(
                     "TUNNEL_CLIENT_MISSING",
                     "安装官方 tunnel-client",
-                    "macOS：`brew install openai/tools/tunnel-client`；其他平台：重跑 "
-                    "`let-dot-watch bootstrap --dot --install-tunnel`",
+                    f"按安装手册准备隧道客户端，或运行 `{self.command('setup', '--dot', '--install-tunnel', '--non-interactive')}`。",
+                    actor="agent",
                 )
             )
             return
@@ -677,6 +743,15 @@ class _Runner:
             with_tunnel=with_tunnel,
             tunnel_bin=self.tunnel_bin,
         )
+        state: HealthState = "down"
+        detail = ""
+        if self.opts.start:
+            state, detail = await probe_local_instance(
+                self.server_url, self.settings.data_dir, transport=self.opts.http_transport
+            )
+            if state in {"foreign", "unhealthy"}:
+                self._port_conflict(started, detail, {})
+                return
         try:
             manager = self.opts.service_manager or get_service_manager()
             installed_paths = manager.install(spec)
@@ -693,12 +768,6 @@ class _Runner:
             self.record("service", "ok", f"已注册 {backend} 后台服务（--no-start，未启动）", started, data=data)
             return
 
-        state, detail = await probe_local_instance(
-            self.server_url, self.settings.data_dir, transport=self.opts.http_transport
-        )
-        if state == "foreign":
-            self._port_conflict(started, detail, data)
-            return
         try:
             if state == "ours":
                 manager.restart(spec)
@@ -755,7 +824,7 @@ class _Runner:
             _action(
                 "PORT_CONFLICT",
                 f"端口 {self.settings.port} 被其他进程占用",
-                "切勿强杀未知进程；改用 `let-dot-watch bootstrap --port <PORT>` 或核对 `--data-dir`。",
+                f"请核对数据目录。更换端口时，仅替换以下命令的 --port 值：`{self.retry_command()}`。",
             )
         )
 
@@ -765,7 +834,8 @@ class _Runner:
                 "SERVICE_START_FAILED",
                 "后台服务启动失败",
                 f"查看 `{self.settings.logs_dir}` 中的非敏感日志，或前台运行 "
-                "`let-dot-watch up --foreground` 排查。",
+                f"`{self.command('up', '--foreground')}` 排查。",
+                actor="agent",
             )
         )
 
@@ -802,6 +872,49 @@ class _Runner:
         elif live and mcp is not None and mcp.status == "fail":
             failure = EXIT_SERVICE_FAIL
             summary += f"；mcp：{mcp.summary}"
+        elif any(c.status == "fail" and c.id != "tunnel" for c in report.checks):
+            failure = EXIT_SERVICE_FAIL
+            for check in report.checks:
+                if check.status == "fail" and check.id.startswith("platform."):
+                    platform = check.id.removeprefix("platform.")
+                    self.add_action(
+                        _action(
+                            f"PLATFORM_{platform.upper()}_FAILED",
+                            f"检查 {platform} 的绑定与授权",
+                            check.fix or check.summary,
+                        )
+                    )
+        elif (
+            self.opts.dot
+            and (events := report.get("events"))
+            and events.details.get("outbox_counts", {}).get("failed")
+        ):
+            failure = EXIT_SERVICE_FAIL
+            self.add_action(
+                _action(
+                    "DELIVERY_FAILED",
+                    "检查事件投递失败",
+                    "检查网络与订阅状态，保留投递记录。",
+                    actor="agent",
+                )
+            )
+        if failure is None:
+            for check_id, stage, requested in (
+                ("browser", "browser", self.opts.install_browser),
+                ("asr", "asr_model", self.opts.install_model),
+            ):
+                dependency = report.get(check_id)
+                if requested and (dependency is None or dependency.status != "pass"):
+                    failure = EXIT_DEP_UNAVAILABLE
+                    if not any(s.name == stage and s.status == "fail" for s in self.steps):
+                        self.add_action(
+                            _action(
+                                f"{check_id.upper()}_NOT_READY",
+                                f"检查 {check_id} 运行依赖",
+                                f"核对安装环境和数据目录。修复后运行 `{self.retry_command()}`。",
+                                actor="agent",
+                            )
+                        )
 
         if failure is not None:
             self.record("doctor", "fail", summary, started, failure=failure)
@@ -823,36 +936,47 @@ class _Runner:
                 return True
         return False
 
-    def build_user_actions(self) -> None:
+    def build_next_actions(self) -> None:
         report = self.doctor_report
         if self.opts.dot:
+            tunnel = report.get("tunnel") if report is not None else None
             if not self.has_dot_creds():
                 self.add_action(
                     _action(
                         "DOT_CREDENTIALS_REQUIRED",
-                        "配置 ChatGPT Dot 隧道凭据（OpenAI Runtime Key + Tunnel ID）",
-                        "在本机终端亲自运行 `let-dot-watch setup --dot` 输入凭据"
-                        "（切勿把密钥粘贴到 AI 对话中），然后运行 `let-dot-watch up --dot`。",
+                        "在本机配置 Dot 隧道凭据",
+                        f"在自己的终端运行 `{self.command('setup', '--dot')}`，输入 Runtime Key 和 Tunnel ID。不要把凭据发到聊天里。",
                     )
                 )
-            else:
-                tunnel = report.get("tunnel") if report is not None else None
-                if tunnel is None or tunnel.status != "pass":
-                    self.add_action(
-                        _action(
-                            "TUNNEL_NOT_READY",
-                            "Dot 隧道尚未就绪",
-                            "运行 `let-dot-watch up --dot` 启动 tunnel-client，然后在 ChatGPT "
-                            "Connectors 中以 No Auth 绑定 MCP，再执行 `let-dot-watch doctor --json --strict`。",
-                        )
+            if tunnel is None or tunnel.status != "pass" or not tunnel.details.get("dot_enabled"):
+                self.add_action(
+                    _action(
+                        "TUNNEL_NOT_READY",
+                        "凭据配置后启动并检查隧道",
+                        f"运行 `{self.command('up', '--dot')}`，再运行 `{self.command('doctor', '--json', '--strict')}`。",
+                        actor="agent",
                     )
+                )
+            events = report.get("events") if report else None
+            if (
+                not events
+                or events.status != "pass"
+                or not events.details.get("active_subscriptions")
+            ):
+                self.add_action(
+                    _action(
+                        "DOT_SUBSCRIPTION_REQUIRED",
+                        "确认 ChatGPT 连接器和 item.ready 订阅",
+                        "隧道就绪后，在 ChatGPT 选择同一条隧道和 No Auth，添加对话指令并启用 item.ready，已有订阅则检查其状态。",
+                    )
+                )
         if not self._platforms_configured():
             self.add_action(
                 _action(
                     "PLATFORM_LOGIN_OPTIONAL",
-                    "登录内容平台并绑定专用收藏夹（可选）",
-                    "`let-dot-watch login bilibili|youtube|xhs|douyin`，然后 "
-                    "`let-dot-watch bind <platform> <收藏夹链接>`。",
+                    "按需登录平台并绑定收藏夹",
+                    f"仅在需要时亲自在本机登录。以 B 站为例：`{self.command('login', 'bilibili')}`，再确认要绑定的收藏夹。",
+                    required=False,
                 )
             )
 
@@ -873,11 +997,11 @@ class _Runner:
             exit_code = next(c for c in _FAILURE_PRIORITY if c in self.failures)
             status: ReportStatus = "failed"
         else:
-            self.build_user_actions()
+            self.build_next_actions()
             if not local_ready:
                 exit_code = EXIT_SERVICE_FAIL
                 status = "failed"
-            elif self.actions:
+            elif any(action["required"] for action in self.actions):
                 exit_code = EXIT_NEEDS_USER_ACTION
                 status = "needs_user_action"
             else:
@@ -912,8 +1036,8 @@ class _Runner:
             _action(
                 "MULTIPLE_INSTALLATIONS",
                 "选择要使用的数据目录",
-                f"继续使用旧目录：`let-dot-watch bootstrap --data-dir {legacy}`；"
-                f"或使用新目录：`let-dot-watch bootstrap --data-dir \"{self.settings.data_dir}\"`"
+                f"继续使用旧目录：`{self.retry_command(data_dir=legacy)}`；"
+                f"或使用新目录：`{self.retry_command()}`"
                 "（也可设置 LET_DOT_WATCH_DATA_DIR）。",
             )
         )

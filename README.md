@@ -20,11 +20,11 @@ https://github.com/x9ggg/let-dot-watch/blob/main/INSTALL.md
 能执行就按手册用 JSON 模式安装，自动配好依赖、离线模型、浏览器、后台服务和隧道。
 不能执行就先确认我的系统，给我可复制的安装命令，再根据结果逐步指导。
 
-退出码 10 表示本机已就绪，不要重装。按 next_actions 区分必做和可选步骤。
+退出码 10 表示本机已就绪，不要重装。按 next_actions 的 actor 和 required 继续。
 凡是需要我亲自操作的步骤，请单独标出【需要你操作】。
 写清在哪里操作、点什么或运行哪条命令、怎样算成功。密钥和扫码授权由我在本机完成。
 不要读取、展示或索要密钥、Cookie 或临时登录链接。
-我完成后请继续配置并自检，分别报告本机服务、Dot 连接和平台登录的实际状态。
+我完成后请继续配置并自检。分别报告本机、转写、浏览器、Dot、通知和平台状态。
 ```
 
 ### 手动安装
@@ -32,7 +32,7 @@ https://github.com/x9ggg/let-dot-watch/blob/main/INSTALL.md
 **macOS / Linux**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/x9ggg/let-dot-watch/main/scripts/install.sh | bash
+script=$(curl -fsSL https://raw.githubusercontent.com/x9ggg/let-dot-watch/main/scripts/install.sh) && test -n "$script" && bash -c "$script" --
 ```
 
 **Windows PowerShell**
@@ -49,11 +49,11 @@ irm https://raw.githubusercontent.com/x9ggg/let-dot-watch/main/scripts/install.p
 
 密钥只在本机填写。已按 NAS 指南用 Docker 启动隧道的用户，可以直接从第 3 步开始。
 
-1. 在本机终端运行 `let-dot-watch setup --dot`，按提示输入 OpenAI Runtime Key 和 Tunnel ID。
+1. 按[隧道指南](INSTALL.md#4-接入-chatgpt-dot)准备 Runtime Key 和 Tunnel ID，在本机运行 `let-dot-watch setup --dot` 输入。
 2. 运行 `let-dot-watch up --dot` 启动隧道。
 3. 在 ChatGPT 中通过该隧道添加 MCP 连接器，认证选 **No Auth**。
 4. 在 Dot 中启用 `item.ready` 通知，把 [对话指令](DOT_PROMPT.md) 复制到任务说明。
-5. 运行 `let-dot-watch doctor --json --strict` 检查服务、隧道和事件订阅。
+5. 运行 `let-dot-watch doctor --json --strict`，确认 `fully_connected` 为 `true`，再让 Dot 调用一次 `list_recent`。
 
 ## 试一条链接
 
@@ -86,7 +86,7 @@ let-dot-watch login bilibili
 let-dot-watch bind bilibili "收藏夹链接或 ID"
 ```
 
-暂停跟踪用 `let-dot-watch unbind bilibili`。其他平台将 `bilibili` 换成 `youtube`、`xhs` 或 `douyin`。YouTube 请用自建播放列表，不支持「稍后观看」和「赞过的视频」。
+暂停跟踪用 `let-dot-watch unbind bilibili`。其他平台将 `bilibili` 换成 `youtube`、`xhs` 或 `douyin`。YouTube 请用自建播放列表，私有列表需先[配置 Google 授权](INSTALL.md#youtube-私有播放列表)。
 
 </details>
 

@@ -15,6 +15,7 @@ Checks (in order, never leaking secret values):
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 import time
@@ -36,6 +37,7 @@ from let_dot_watch.config import (
 )
 from let_dot_watch.db import MIN_SQLITE_VERSION
 from let_dot_watch.mcp.delivery import signing_key, subscription_aad, validate_callback_url
+from let_dot_watch.mcp.tools import TOOL_NAMES
 from let_dot_watch.media.asr import SenseVoiceASRBackend
 from let_dot_watch.media.audio import probe_ffmpeg_capabilities
 from let_dot_watch.platforms.paths import compute_instance_id, sqlite_readonly_uri
@@ -157,7 +159,14 @@ class DoctorReport:
 
     @property
     def ok(self) -> bool:
-        return all(c.status != "fail" for c in self.checks)
+        if any(c.status == "fail" for c in self.checks):
+            return False
+        if not self.strict_live:
+            return True
+        tunnel = self.get("tunnel")
+        if tunnel and tunnel.details.get("dot_enabled"):
+            return self.fully_connected
+        return self.local_ready
 
     def get(self, check_id: str) -> CheckResult | None:
         return next((c for c in self.checks if c.id == check_id), None)
@@ -178,7 +187,8 @@ class DoctorReport:
     @property
     def fully_connected(self) -> bool:
         """Local ready AND Dot tunnel ready AND at least one active MCP Events subscription."""
-        if not self.local_ready:
+        mcp = self.get("mcp")
+        if not self.local_ready or mcp is None or mcp.status != "pass":
             return False
         tunnel = self.get("tunnel")
         events = self.get("events")
@@ -187,7 +197,7 @@ class DoctorReport:
         if events is None:
             return False
         active_subs = int(events.details.get("active_subscriptions", 0) or 0)
-        return events.status == "pass" or active_subs > 0
+        return events.status == "pass" and active_subs > 0
 
     @property
     def counts(self) -> dict[str, int]:
@@ -461,6 +471,33 @@ def _check_ffmpeg() -> CheckResult:
         status="pass",
         summary=f"FFmpeg{version_str} 可用：{ffmpeg_path}",
         details=details,
+    )
+
+
+async def _check_browser() -> CheckResult:
+    """Check the executable used by this interpreter, without opening a login session."""
+    if importlib.util.find_spec("playwright") is not None:
+        try:
+            from playwright.async_api import async_playwright
+
+            async with async_playwright() as playwright:
+                executable = Path(playwright.chromium.executable_path)
+                if executable.is_file() and os.access(executable, os.X_OK):
+                    return CheckResult(
+                        id="browser",
+                        layer="media",
+                        status="pass",
+                        summary="Playwright Chromium 可执行文件已就绪（未发起登录）",
+                    )
+        except Exception:
+            # Do not copy third-party diagnostics or environment values into the report.
+            pass
+    return CheckResult(
+        id="browser",
+        layer="media",
+        status="warn",
+        summary="未检测到可用的 Playwright Chromium，小红书和抖音扫码可能不可用",
+        fix="检查 login 扩展与浏览器下载，再按安装手册修复浏览器。",
     )
 
 
@@ -765,6 +802,25 @@ def verify_healthz_identity(response: httpx.Response, data_dir: Path) -> str | N
     return check_healthz_payload(payload, data_dir)
 
 
+def _rpc_result(response: httpx.Response, request_id: int) -> dict[str, Any] | None:
+    if response.status_code != 200:
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if (
+        not isinstance(body, dict)
+        or body.get("jsonrpc") != "2.0"
+        or type(body.get("id")) is not int
+        or body["id"] != request_id
+        or "error" in body
+        or not isinstance(body.get("result"), dict)
+    ):
+        return None
+    return dict(body["result"])
+
+
 async def _check_mcp(
     settings: Settings,
     store: SecretStore,
@@ -883,14 +939,38 @@ async def _check_mcp(
                     fix="确认运行中的服务与当前 LET_DOT_WATCH_DATA_DIR 指向同一套 `/data/secrets/`。",
                     details={"server_url": base, "authed_status": authed.status_code},
                 )
-            if authed.status_code >= 500:
+            init_result = _rpc_result(authed, 1)
+            if (
+                not init_result
+                or not isinstance(init_result.get("protocolVersion"), str)
+                or not init_result["protocolVersion"]
+                or not isinstance(init_result.get("capabilities"), dict)
+                or not isinstance(init_result.get("serverInfo"), dict)
+            ):
                 return CheckResult(
                     id="mcp",
                     layer="mcp",
                     status="fail",
-                    summary=f"/mcp/ 初始化返回服务端错误 HTTP {authed.status_code}",
+                    summary=f"/mcp/ 初始化失败或 JSON-RPC 响应无效（HTTP {authed.status_code}）",
                     fix="查看服务日志定位 MCP 初始化异常。",
                     details={"server_url": base, "authed_status": authed.status_code},
+                )
+            listed = await client.post(
+                f"{base}/mcp/",
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                headers={**headers_base, "Authorization": f"Bearer {mcp_key}"},
+            )
+            tools = (_rpc_result(listed, 2) or {}).get("tools")
+            if not isinstance(tools, list) or not set(TOOL_NAMES).issubset(
+                t["name"] for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)
+            ):
+                return CheckResult(
+                    id="mcp",
+                    layer="mcp",
+                    status="fail",
+                    summary=f"/mcp/ tools/list 失败或缺少必需工具（HTTP {listed.status_code}）",
+                    fix="确认连接到正确版本的 let-dot-watch 服务。",
+                    details={"server_url": base, "tools_status": listed.status_code},
                 )
     except httpx.HTTPError as exc:
         return CheckResult(
@@ -906,7 +986,7 @@ async def _check_mcp(
         id="mcp",
         layer="mcp",
         status="pass",
-        summary=f"/healthz 正常，/mcp/ 鉴权与密钥隔离验证通过（{base}）",
+        summary=f"/healthz 正常，/mcp/ 鉴权、初始化与工具列表验证通过（{base}）",
         details={"server_url": base, "authed_status": authed.status_code},
     )
 
@@ -1040,7 +1120,11 @@ async def _check_events(settings: Settings, store: SecretStore, *, db_ok: bool) 
         str(s["id"]) for s in subs if float(s["expires_at"]) <= float(s["renewed_at"])
     ]
     active_subs = [
-        s for s in subs if s["cancelled_at"] is None and float(s["expires_at"]) > now
+        s
+        for s in subs
+        if s["event_name"] == "item.ready"
+        and s["cancelled_at"] is None
+        and float(s["expires_at"]) > now
     ]
 
     corrupt_subs: list[str] = []
@@ -1219,6 +1303,7 @@ async def run_doctor(
     checks.append(_check_secrets(settings))
     checks.append(_check_ffmpeg())
     checks.append(_check_asr(settings))
+    checks.append(await _check_browser())
 
     sources = await _load_sources(settings) if db_ok else {}
     for platform in SUPPORTED_PLATFORMS:

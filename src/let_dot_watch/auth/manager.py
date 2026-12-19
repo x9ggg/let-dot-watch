@@ -43,6 +43,7 @@ from let_dot_watch.auth.browser_qr import (
 from let_dot_watch.auth.youtube_oauth import (
     TESTING_TRAP_WARNING_ZH,
     OAuthStartResult,
+    YouTubeOAuthError,
     build_authorization_request,
     exchange_authorization_code,
     verify_oauth_state,
@@ -374,18 +375,30 @@ class AuthManager:
             session.opened_at = self._clock()
         if session.youtube_oauth is not None:
             return session.youtube_oauth
-        client_id = self._settings.youtube_oauth_client_id.strip()
+        client_id, _ = self._secret_store.youtube_client(self._settings.youtube_oauth_client_id)
         if not client_id:
-            session.message = (
-                "未配置 LET_DOT_WATCH_YOUTUBE_OAUTH_CLIENT_ID。公开/不公开列出的播放列表可免登录直接运行。"
-            )
+            session.message = "私有播放列表请先在本机运行 let-dot-watch setup --youtube。"
             return None
         session.youtube_oauth = build_authorization_request(
             client_id=client_id,
             redirect_uri=callback_url,
         )
         session.message = "请点击下方按钮前往 Google 官方授权页面"
+        session.meta["youtube_client_id"] = client_id
         return session.youtube_oauth
+
+    def claim_youtube_session(self, state: str | None) -> LoginSession:
+        """Consume one matching flow before the first await so callbacks cannot race."""
+        for session in self._sessions.values():
+            oauth = session.youtube_oauth
+            if session.platform == "youtube" and oauth and verify_oauth_state(oauth.state, state):
+                break
+        else:
+            raise HTTPException(status_code=400, detail="Invalid or already used OAuth state")
+        del self._sessions[session.session_id]
+        if session.is_expired(self._clock()):
+            raise HTTPException(status_code=410, detail="OAuth session expired")
+        return session
 
     async def ensure_browser_session(self, session: LoginSession) -> EphemeralBrowserSession:
         if session.platform not in ("xhs", "douyin"):
@@ -472,24 +485,24 @@ class AuthManager:
         if not verify_oauth_state(session.youtube_oauth.state, state):
             raise HTTPException(status_code=400, detail="OAuth CSRF state mismatch")
 
-        client_secret = ""
+        client_id, client_secret = self._secret_store.youtube_client(
+            self._settings.youtube_oauth_client_id
+        )
+        if not client_id or client_id != session.meta.get("youtube_client_id"):
+            raise HTTPException(status_code=409, detail="OAuth client changed. Restart login.")
         if self._youtube_client_secret_provider is not None:
             client_secret = self._youtube_client_secret_provider()
-        elif self._secret_store.secrets_dir.joinpath("youtube_oauth_client_secret.key").exists():
-            client_secret = (
-                self._secret_store.secrets_dir.joinpath("youtube_oauth_client_secret.key")
-                .read_text(encoding="utf-8")
-                .strip()
-            )
 
         token_payload = await exchange_authorization_code(
-            client_id=self._settings.youtube_oauth_client_id,
+            client_id=client_id,
             client_secret=client_secret,
             code=code,
             redirect_uri=session.youtube_oauth.redirect_uri,
             code_verifier=session.youtube_oauth.code_verifier,
             http_client=self._http_client,
         )
+        if not token_payload.get("access_token") or not token_payload.get("refresh_token"):
+            raise YouTubeOAuthError("Incomplete OAuth grant. Authorize offline access again.")
         await self._persist_platform_auth("youtube", token_payload)
         await self.destroy_session(session.session_id, final_state="success")
         return token_payload
@@ -635,7 +648,7 @@ poll();
             )
 
         if session.platform == "youtube":
-            callback_url = str(request.url_for("youtube_oauth_callback", session_id=session_id))
+            callback_url = str(request.url_for("youtube_oauth_callback"))
             oauth = manager.ensure_youtube_oauth(session, callback_url=callback_url)
             warn_html = f'<div class="warn">{html.escape(TESTING_TRAP_WARNING_ZH)}</div>'
             if oauth is not None:
@@ -647,7 +660,7 @@ poll();
             else:
                 body = (
                     warn_html
-                    + "<p>当前未配置 Google OAuth Client ID：公开或不公开列出的播放列表可免登录直接使用。</p>"
+                    + "<p>私有播放列表请在本机运行 let-dot-watch setup --youtube 后重新登录。公开或不公开列出的播放列表可以免登录使用。</p>"
                 )
             return HTMLResponse(
                 _render_login_html(session=session, token=token, body_html=body, extra_script="", now=now)
@@ -789,27 +802,25 @@ pollStatus();
         )
         return JSONResponse({"ok": True})
 
-    @router.get("/{session_id}/oauth/callback", name="youtube_oauth_callback", response_class=HTMLResponse)
+    @router.get("/oauth/callback", name="youtube_oauth_callback", response_class=HTMLResponse)
     async def youtube_oauth_callback(
-        session_id: str,
         request: Request,
         code: str | None = Query(default=None),
         state: str | None = Query(default=None),
         error: str | None = Query(default=None),
     ) -> HTMLResponse:
         _guard_private_ip(request)
-        session = manager._sessions.get(session_id)
-        if session is None:
-            raise HTTPException(status_code=404, detail="OAuth session not found or already closed")
-        if session.is_expired(manager._clock()):
-            await manager.destroy_session(session_id, final_state="expired")
-            raise HTTPException(status_code=410, detail="OAuth session expired")
-        if error:
-            await manager.destroy_session(session_id, final_state="error")
-            raise HTTPException(status_code=400, detail=f"Google OAuth returned error: {error}")
-        if not code or not state:
+        if not state or not (code or error):
             raise HTTPException(status_code=400, detail="Missing OAuth code or state parameter")
-        await manager.complete_youtube_oauth(session, code=code, state=state)
+        session = manager.claim_youtube_session(state)
+        if error or not code:
+            raise HTTPException(status_code=400, detail="Google OAuth 未授权，请重新登录。")
+        try:
+            await manager.complete_youtube_oauth(session, code=code, state=state)
+        except (YouTubeOAuthError, httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(
+                status_code=502, detail="Google 授权失败，请检查配置后重新登录。"
+            ) from exc
         secrets_dir_escaped = html.escape(str(manager._settings.secrets_dir))
         return HTMLResponse(
             "<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"

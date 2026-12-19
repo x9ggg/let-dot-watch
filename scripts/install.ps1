@@ -47,6 +47,9 @@ function Fail-Install {
         [string]$Message
     )
     [Console]::Error.WriteLine("[let-dot-watch] ERROR: $Message")
+    if ($Json) {
+        [Console]::Out.WriteLine((@{stage="launcher"; status="failed"; local_ready=$false; fully_connected=$false; exit_code=$ExitCode; next_actions=@()} | ConvertTo-Json -Compress))
+    }
     if ($useProcessExit) {
         exit $ExitCode
     }
@@ -164,78 +167,27 @@ function Find-Ffmpeg {
 $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE "AppData\Local" }
 Refresh-ProcessPath -LocalAppDataDir $localAppData
 
-$repoUrl = if ($env:LET_DOT_WATCH_REPO_URL) { $env:LET_DOT_WATCH_REPO_URL } else { "https://github.com/x9ggg/let-dot-watch.git" }
-$zipUrl = if ($env:LET_DOT_WATCH_ZIP_URL) { $env:LET_DOT_WATCH_ZIP_URL } else { "https://github.com/x9ggg/let-dot-watch/archive/refs/heads/main.zip" }
-$defaultSrcDir = if ($env:LET_DOT_WATCH_SRC_DIR) { $env:LET_DOT_WATCH_SRC_DIR } else { Join-Path $localAppData "let-dot-watch\src" }
+# Never delete or reset the old source cache. uv owns remote downloads.
+$remoteSource = "https://github.com/x9ggg/let-dot-watch/archive/refs/heads/main.zip"
+if ($env:LET_DOT_WATCH_ZIP_URL) { $remoteSource = $env:LET_DOT_WATCH_ZIP_URL }
+if ($env:LET_DOT_WATCH_REPO_URL) { $remoteSource = "git+$($env:LET_DOT_WATCH_REPO_URL)@main" }
 
-# 1. Detect local repo or download standalone source (works with or without Git).
 $srcDir = ""
-if (Test-LetDotWatchRepo -Dir $PWD.Path) {
+if ($env:LET_DOT_WATCH_SRC_DIR) {
+    if (-not (Test-LetDotWatchRepo -Dir $env:LET_DOT_WATCH_SRC_DIR)) {
+        Fail-Install -ExitCode 30 -Message "LET_DOT_WATCH_SRC_DIR must point to an existing let-dot-watch checkout."
+    }
+    $srcDir = (Resolve-Path -LiteralPath $env:LET_DOT_WATCH_SRC_DIR).Path
+} elseif (Test-LetDotWatchRepo -Dir $PWD.Path) {
     $srcDir = $PWD.Path
-    Write-Log "Using local repository: $srcDir"
 } elseif (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
     $scriptParent = Split-Path -Parent $PSScriptRoot
     if (Test-LetDotWatchRepo -Dir $scriptParent) {
         $srcDir = $scriptParent
-        Write-Log "Using repository from script path: $srcDir"
     }
 }
-
-if ([string]::IsNullOrWhiteSpace($srcDir)) {
-    $srcDir = $defaultSrcDir
-    $srcParent = Split-Path -Parent $srcDir
-    if (-not (Test-Path -LiteralPath $srcParent)) {
-        New-Item -ItemType Directory -Path $srcParent -Force | Out-Null
-    }
-
-    $gitCmd = Get-Command git -ErrorAction SilentlyContinue
-    if ($gitCmd) {
-        try {
-            if (Test-Path -LiteralPath (Join-Path $srcDir ".git")) {
-                Write-Log "Updating cached repository in $srcDir..."
-                Invoke-NativeToStderr -FilePath $gitCmd.Source -ArgumentList @("-C", $srcDir, "fetch", "--depth", "1", "origin", "main") | Out-Null
-                Invoke-NativeToStderr -FilePath $gitCmd.Source -ArgumentList @("-C", $srcDir, "reset", "--hard", "FETCH_HEAD") | Out-Null
-            } else {
-                Write-Log "Cloning $repoUrl into $srcDir..."
-                if (Test-Path -LiteralPath $srcDir) {
-                    Remove-Item -LiteralPath $srcDir -Recurse -Force
-                }
-                Invoke-NativeToStderr -FilePath $gitCmd.Source -ArgumentList @("clone", "--depth", "1", $repoUrl, $srcDir) | Out-Null
-            }
-        } catch {
-            Fail-Install -ExitCode 20 -Message "Failed to fetch repository via git ($($_.Exception.Message)). Check network or HTTP_PROXY/HTTPS_PROXY."
-        }
-    } else {
-        Write-Log "git not found; downloading source ZIP from $zipUrl..."
-        $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("let-dot-watch-dl-" + [Guid]::NewGuid().ToString("N"))
-        $tmpZip = Join-Path $tmpRoot "main.zip"
-        $tmpExtract = Join-Path $tmpRoot "extract"
-        try {
-            New-Item -ItemType Directory -Path $tmpExtract -Force | Out-Null
-            Invoke-WebRequest -Uri $zipUrl -OutFile $tmpZip -UseBasicParsing
-            Expand-Archive -LiteralPath $tmpZip -DestinationPath $tmpExtract -Force
-            $extractedRoot = $null
-            foreach ($child in (Get-ChildItem -LiteralPath $tmpExtract -Directory)) {
-                if (Test-LetDotWatchRepo -Dir $child.FullName) {
-                    $extractedRoot = $child.FullName
-                    break
-                }
-            }
-            if (-not $extractedRoot) {
-                throw "ZIP archive did not contain a valid let-dot-watch pyproject.toml."
-            }
-            if (Test-Path -LiteralPath $srcDir) {
-                Remove-Item -LiteralPath $srcDir -Recurse -Force
-            }
-            Move-Item -LiteralPath $extractedRoot -Destination $srcDir
-        } catch {
-            Fail-Install -ExitCode 20 -Message "Failed to download/extract $zipUrl ($($_.Exception.Message)). Check network or proxy."
-        } finally {
-            if (Test-Path -LiteralPath $tmpRoot) {
-                Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
-            }
-        }
-    }
+if (-not $srcDir -and $remoteSource -notmatch '^(git[+])?https://') {
+    Fail-Install -ExitCode 40 -Message "Remote source must use HTTPS."
 }
 
 # 2. Ensure uv is installed.
@@ -296,14 +248,12 @@ if ($env:LET_DOT_WATCH_INSTALL_LOGIN -ne "0") {
     $extras.Add("login")
 }
 
-$spec = $srcDir
-if ($extras.Count -gt 0) {
-    $spec = "${srcDir}[$($extras -join ',')]"
-}
+$suffix = if ($extras.Count -gt 0) { "[$($extras -join ',')]" } else { "" }
+$spec = if ($srcDir) { "${srcDir}${suffix}" } else { "let-dot-watch${suffix} @ $remoteSource" }
 
-Write-Log "Installing let-dot-watch via uv tool install ($spec)..."
+Write-Log "Installing let-dot-watch via uv tool install..."
 try {
-    Invoke-NativeToStderr -FilePath $uvCmd.Source -ArgumentList @("tool", "install", "--force", "--python", "3.12", $spec) | Out-Null
+    Invoke-NativeToStderr -FilePath $uvCmd.Source -ArgumentList @("tool", "install", "--force", "--refresh-package", "let-dot-watch", "--python", "3.12", $spec) | Out-Null
 } catch {
     Fail-Install -ExitCode 20 -Message "uv tool install failed ($($_.Exception.Message)). Set UV_DEFAULT_INDEX or HTTP_PROXY/HTTPS_PROXY if needed."
 }
@@ -374,7 +324,7 @@ if ($ExtraArgs) {
     }
 }
 
-Write-Log "Handing off to: $letDotWatchExe $($bootstrapArgs -join ' ')"
+Write-Log "Handing off to: $letDotWatchExe bootstrap"
 $ErrorActionPreference = 'Continue'
 & $letDotWatchExe @bootstrapArgs
 $bootstrapExit = $LASTEXITCODE

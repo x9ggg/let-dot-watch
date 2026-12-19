@@ -428,6 +428,32 @@ class SecretStore:
     def has_openai_key(self) -> bool:
         return self.get_openai_key() is not None
 
+    def save_youtube_client(self, client_id: str, client_secret: str) -> None:
+        """Store the pair together so a running server never sees a partial update."""
+        if not client_id.strip() or not client_secret.strip():
+            raise ValueError("YouTube OAuth client ID and secret are required")
+        payload = json.dumps([client_id.strip(), client_secret.strip()])
+        blob = self.encrypt_field(payload, aad="youtube_oauth_client")
+        _atomic_write_secret(self._dir / "auth_youtube_client.enc", blob)
+
+    def youtube_client(self, fallback_id: str = "") -> tuple[str, str]:
+        path = self._dir / "auth_youtube_client.enc"
+        if path.exists():
+            data = json.loads(
+                self.decrypt_field(_read_secret_bytes(path), aad="youtube_oauth_client")
+            )
+            if (
+                not isinstance(data, list)
+                or len(data) != 2
+                or not all(isinstance(value, str) and value for value in data)
+            ):
+                raise SecretError("Invalid YouTube OAuth client configuration")
+            return data[0], data[1]
+        # Compatibility with existing installations configured before setup --youtube.
+        legacy = self._dir / "youtube_oauth_client_secret.key"
+        secret = self._read_text_key(legacy, legacy.name) if fallback_id and legacy.exists() else ""
+        return fallback_id.strip(), secret
+
     def verify_mcp_key(self, candidate: str | None) -> bool:
         """Verify an API key for ``/mcp/`` in constant time."""
         if not candidate:

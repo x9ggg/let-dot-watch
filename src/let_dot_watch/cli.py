@@ -27,8 +27,10 @@ from let_dot_watch.bootstrap.runner import (
     EXIT_SERVICE_FAIL,
     BootstrapOptions,
     BootstrapReport,
+    instance_command,
     probe_local_instance,
     run_bootstrap,
+    server_url_for,
 )
 from let_dot_watch.config import (
     SUPPORTED_PLATFORMS,
@@ -59,7 +61,6 @@ from let_dot_watch.setup.systemd import (
 )
 from let_dot_watch.setup.tunnel import (
     COMPOSE_MCP_URL,
-    NATIVE_MCP_URL,
     TUNNEL_ENV_FILENAME,
     TUNNEL_HEALTH_PORT,
     TUNNEL_IMAGE,
@@ -140,8 +141,7 @@ def _load_settings(
 
 
 def _default_server_url(settings: Settings) -> str:
-    host = "127.0.0.1" if settings.host in {"0.0.0.0", "::", ""} else settings.host
-    return f"http://{host}:{settings.port}"
+    return server_url_for(settings)
 
 
 def _format_ts(ts: float | None) -> str:
@@ -205,19 +205,15 @@ def _render_client_guides(settings: Settings, store: SecretStore, *, dot: bool =
     )
 
 
-def _next_step_commands(*, dot: bool) -> list[str]:
-    """OS-aware "next steps" shown after `setup`."""
+def _next_step_commands(settings: Settings, *, dot: bool) -> list[str]:
     if in_container():
-        return compose_commands(dot=dot)
-    cmds = [
-        f"let-dot-watch up{' --dot' if dot else ''}",
-        "let-dot-watch doctor --json --strict",
-        "let-dot-watch login bilibili   # 或 youtube / xhs / douyin",
+        return compose_commands(dot=dot)[1:]
+    windows = host_os_name() == "windows"
+    args = ["up", "--dot"] if dot else ["up"]
+    return [
+        instance_command(settings, *args, windows=windows),
+        instance_command(settings, "doctor", "--json", "--strict", windows=windows),
     ]
-    if host_os_name() == "linux":
-        cmds.append("# NAS / Docker 部署可改用：")
-        cmds.extend(compose_commands(dot=dot))
-    return cmds
 
 
 def _prompt_optional(
@@ -256,6 +252,10 @@ async def _init_storage(settings: Settings) -> dict[str, Any]:
 
 @app.command()
 def setup(
+    youtube: Annotated[
+        bool,
+        typer.Option("--youtube", help="在本机交互式配置私有播放列表所需的 Google OAuth 客户端。"),
+    ] = False,
     dot: Annotated[
         bool,
         typer.Option("--dot/--no-dot", help="配置 ChatGPT Dot 隧道并输出即用对话指令。"),
@@ -264,6 +264,8 @@ def setup(
         Path | None,
         typer.Option("--data-dir", help="数据目录（默认读取 LET_DOT_WATCH_DATA_DIR 或平台标准用户数据目录）。"),
     ] = None,
+    host: Annotated[str | None, typer.Option("--host", help="本机服务监听地址。")] = None,
+    port: Annotated[int | None, typer.Option("--port", min=1, max=65535)] = None,
     tunnel_id: Annotated[
         str | None,
         typer.Option("--tunnel-id", help="OpenAI Tunnel ID（非敏感标识，如 tunnel_xxx）。"),
@@ -297,8 +299,11 @@ def setup(
     if print_prompt:
         typer.echo(render_dot_prompt())
         return
+    if youtube and (non_interactive or not sys.stdin.isatty()):
+        typer.echo("请在自己的交互式终端运行 setup --youtube。", err=True)
+        raise typer.Exit(code=30)
 
-    settings = _load_settings(data_dir)
+    settings = _load_settings(data_dir, host=host, port=port)
     resolved_bin_dir = tunnel_bin_dir if tunnel_bin_dir is not None else settings.bin_dir
     db_info = asyncio.run(_init_storage(settings))
 
@@ -314,6 +319,24 @@ def setup(
         f"{name}({'新建' if is_new else '保留'})" for name, is_new in created.items()
     )
     typer.echo(f"  0600 密钥: {key_summary}（位于 {store.secrets_dir}，权限 0600，绝不输出明文）")
+
+    if youtube:
+        typer.echo("在 Google Cloud 为 Web 应用登记固定回调地址，使用打开登录页的同一域名和端口。")
+        typer.echo(f"  本机示例 http://127.0.0.1:{settings.port}/login/oauth/callback")
+        client_id = _prompt_optional("Google OAuth Client ID", hide_input=True)
+        client_secret = _prompt_optional("Google OAuth Client Secret", hide_input=True)
+        if not client_id or not client_secret:
+            typer.echo("凭据不完整，未修改 YouTube 配置。", err=True)
+            raise typer.Exit(code=30)
+        store.save_youtube_client(client_id, client_secret)
+        login_cmd = instance_command(
+            settings, "login", "youtube", windows=host_os_name() == "windows"
+        )
+        if in_container():
+            login_cmd = "docker compose -f docker/compose.yml exec let-dot-watch let-dot-watch login youtube"
+        typer.echo(f"已加密保存 OAuth 配置。请在自己的终端运行 `{login_cmd}` 完成授权。")
+        if not dot:
+            return
 
     if dot:
         if openai_key_stdin:
@@ -344,7 +367,7 @@ def setup(
         saved_openai_key = store.get_openai_key()
         if resolved_tunnel_id:
             container_mode = in_container()
-            mcp_url = COMPOSE_MCP_URL if container_mode else NATIVE_MCP_URL
+            mcp_url = COMPOSE_MCP_URL if container_mode else f"{server_url_for(settings)}/mcp/"
             health_addr = (
                 f"0.0.0.0:{TUNNEL_HEALTH_PORT}"
                 if container_mode
@@ -416,7 +439,7 @@ def setup(
 
     typer.secho(f"提示（YouTube）：{TESTING_TRAP_WARNING_ZH}", fg=typer.colors.YELLOW)
     typer.echo("\n下一步建议：")
-    for cmd in _next_step_commands(dot=dot):
+    for cmd in _next_step_commands(settings, dot=dot):
         typer.echo(f"  $ {cmd}")
 
 
@@ -713,13 +736,15 @@ def _print_doctor_human(report: DoctorReport) -> None:
     counts = report.counts
     summary_color = (
         typer.colors.RED
-        if counts["fail"] > 0
+        if not report.ok
         else (typer.colors.YELLOW if counts["warn"] > 0 else typer.colors.GREEN)
     )
     typer.secho(
         f"汇总：{counts['pass']} 通过 / {counts['warn']} 警告 / {counts['fail']} 失败",
         fg=summary_color,
     )
+    if report.strict_live and not report.ok:
+        typer.secho("严格自检未通过，请核对上面的失败或未就绪项目。", fg=typer.colors.RED)
 
 
 @app.command()
@@ -746,7 +771,7 @@ def doctor(
     ] = False,
     strict: Annotated[
         bool,
-        typer.Option("--strict", help="将未运行的服务或隧道视为严重失败（返回非零退出码）。"),
+        typer.Option("--strict", help="验证在线服务。已配置 Dot 时还要求隧道和 item.ready 订阅就绪。"),
     ] = False,
 ) -> None:
     """分层端到端诊断：SQLite/WAL、0600 密钥隔离、FFmpeg/ASR、四平台、MCP/隧道、Events。"""
@@ -1441,9 +1466,12 @@ def _print_bootstrap_human(report: BootstrapReport) -> None:
         badge = {"ok": "OK  ", "skipped": "SKIP", "warn": "WARN", "fail": "FAIL"}[step.status]
         typer.echo(f"  [{badge}] {step.name:<16} {step.detail}")
     if report.next_actions:
-        typer.echo("\n需要你亲自完成：")
+        typer.echo("\n后续步骤")
         for action in report.next_actions:
-            typer.echo(f"  - {action['title']}：{action['command_or_hint']}")
+            label = "需要你操作" if action["actor"] == "user" else "助手可执行"
+            if not action["required"]:
+                label = "可选"
+            typer.echo(f"  【{label}】{action['title']}。{action['command_or_hint']}")
 
 
 @app.command()
@@ -1605,7 +1633,7 @@ def up(
     _dot_tunnel_warnings(settings, spec, dot=dot)
 
     state, detail = asyncio.run(probe_local_instance(_default_server_url(settings), settings.data_dir))
-    if state == "foreign":
+    if state in {"foreign", "unhealthy"}:
         typer.secho(
             f"✗ PORT_CONFLICT：端口 {settings.port} 已被非本实例进程占用（{detail}）。"
             "切勿强杀未知进程，请改用 `--port <PORT>`。",

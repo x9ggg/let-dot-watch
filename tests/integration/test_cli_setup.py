@@ -582,6 +582,17 @@ async def test_doctor_live_mcp_and_tunnel_and_events_integration(tmp_path: Path)
             http_transport=transport,
             tunnel_transport=tunnel_transport,
         )
+        assert report.fully_connected
+        assert await asgi_app.state.db.cancel_subscription(sub_id)
+        after_cancel = await run_doctor(
+            settings,
+            strict_live=True,
+            http_transport=transport,
+            tunnel_transport=tunnel_transport,
+        )
+        assert after_cancel.local_ready
+        assert not after_cancel.ok and not after_cancel.fully_connected
+        assert after_cancel.get("events").details["active_subscriptions"] == 0
 
     assert report.ok, report.to_dict()
     by_id = {c.id: c for c in report.checks}

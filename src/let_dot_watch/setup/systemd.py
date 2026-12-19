@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Final
 
 from let_dot_watch.setup.tunnel import (
-    NATIVE_MCP_URL,
     TUNNEL_ENV_FILENAME,
     TUNNEL_HEALTH_PORT,
     TUNNEL_IMAGE,
@@ -107,6 +106,14 @@ WantedBy=multi-user.target
 """
 
 
+def _mcp_url(opts: UnitOptions) -> str:
+    host = _check("host", opts.host)
+    connect_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
+    if ":" in connect_host and not connect_host.startswith("["):
+        connect_host = f"[{connect_host}]"
+    return f"http://{connect_host}:{opts.port}/mcp/"
+
+
 def render_tunnel_unit(opts: UnitOptions) -> str:
     data = _check("data_dir", opts.data_dir.as_posix())
     tunnel_bin = shlex.quote(_check("tunnel_bin", opts.tunnel_bin.as_posix()))
@@ -121,7 +128,7 @@ User={_check("user", opts.user)}
 Group={_check("group", opts.group)}
 # Tunnel ID lives in 0600 tunnel.env; both API keys are read directly from 0600 files via file:.
 EnvironmentFile={data}/secrets/{TUNNEL_ENV_FILENAME}
-Environment=MCP_SERVER_URL={NATIVE_MCP_URL}
+Environment=MCP_SERVER_URL={_mcp_url(opts)}
 Environment=MCP_OAUTH_DISCOVERY=disabled
 Environment="MCP_EXTRA_HEADERS=X-API-Key: file:{data}/secrets/mcp.key"
 Environment=HEALTH_LISTEN_ADDR=127.0.0.1:{opts.tunnel_health_port}
@@ -184,9 +191,7 @@ def render_user_tunnel_unit(opts: UnitOptions) -> str:
     if not 1 <= opts.tunnel_health_port <= 65535:
         raise ValueError("tunnel_health_port 超出范围")
     data = _check("data_dir", opts.data_dir.as_posix())
-    host = _check("host", opts.host)
-    connect_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
-    mcp_url = f"http://{connect_host}:{opts.port}/mcp/"
+    mcp_url = _mcp_url(opts)
     env_file = f"{data}/secrets/{TUNNEL_ENV_FILENAME}"
     mcp_key = f"{data}/secrets/mcp.key"
     openai_key = f"{data}/secrets/openai.key"
@@ -247,7 +252,8 @@ def compose_commands(*, compose_file: str = DEFAULT_COMPOSE_FILE, dot: bool) -> 
     base = f"docker compose -f {shlex.quote(compose_file)}"
     setup = f"{base} run --rm -it let-dot-watch let-dot-watch setup" + (" --dot" if dot else "")
     up = f"{base} --profile dot up -d" if dot else f"{base} up -d"
-    return [setup, up, f"{base} exec let-dot-watch let-dot-watch doctor"]
+    model = f"{base} run --rm -T let-dot-watch let-dot-watch download-model"
+    return [setup, model, up, f"{base} exec -T let-dot-watch let-dot-watch doctor --json --strict"]
 
 
 def in_container() -> bool:

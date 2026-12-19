@@ -13,6 +13,9 @@ die() {
   local code="$1"
   shift
   printf '[let-dot-watch] ERROR: %s\n' "$*" >&2
+  if [[ "$WANT_JSON" -eq 1 ]]; then
+    printf '{"stage":"launcher","status":"failed","local_ready":false,"fully_connected":false,"exit_code":%d,"next_actions":[]}\n' "$code"
+  fi
   exit "$code"
 }
 
@@ -63,15 +66,17 @@ export PATH
 OS_NAME="$(uname -s)"
 REPO_URL="${LET_DOT_WATCH_REPO_URL:-https://github.com/x9ggg/let-dot-watch.git}"
 TARBALL_URL="${LET_DOT_WATCH_TARBALL_URL:-https://github.com/x9ggg/let-dot-watch/archive/refs/heads/main.tar.gz}"
-DEFAULT_SRC_DIR="${LET_DOT_WATCH_SRC_DIR:-$HOME/.local/share/let-dot-watch-src}"
+
 
 # Parse flags relevant to pre-bootstrap OS dependency hints (Bash 3.2 safe under set -u).
 # Connect to ChatGPT Dot by default; pass `--no-dot` to opt out.
 WANT_DOT=1
+WANT_JSON=0
 NO_INSTALL_TUNNEL=0
 if [[ $# -gt 0 ]]; then
   for arg in "$@"; do
     case "$arg" in
+      --json) WANT_JSON=1 ;;
       --dot) WANT_DOT=1 ;;
       --no-dot) WANT_DOT=0 ;;
       --no-install-tunnel) NO_INSTALL_TUNNEL=1 ;;
@@ -82,7 +87,10 @@ fi
 
 # 1. Locate local let-dot-watch repository or fetch standalone source.
 SRC_DIR=""
-if is_repo_dir "$PWD"; then
+if [[ -n "${LET_DOT_WATCH_SRC_DIR:-}" ]]; then
+  is_repo_dir "$LET_DOT_WATCH_SRC_DIR" || die 30 "LET_DOT_WATCH_SRC_DIR must point to an existing let-dot-watch checkout."
+  SRC_DIR="$(cd "$LET_DOT_WATCH_SRC_DIR" && pwd)"
+elif is_repo_dir "$PWD"; then
   SRC_DIR="$PWD"
   log "Using local repository: $SRC_DIR"
 elif [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
@@ -93,55 +101,13 @@ elif [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   fi
 fi
 
-if [[ -z "$SRC_DIR" ]]; then
-  SRC_DIR="$DEFAULT_SRC_DIR"
-  mkdir -p "$(dirname "$SRC_DIR")" >&2
-  if command -v git >/dev/null 2>&1; then
-    if [[ -d "$SRC_DIR/.git" ]]; then
-      log "Updating cached repository in $SRC_DIR..."
-      git -C "$SRC_DIR" fetch --depth 1 origin main >&2 \
-        || die 20 "Failed to fetch updates from $REPO_URL (check network/proxy)."
-      git -C "$SRC_DIR" reset --hard FETCH_HEAD >&2 \
-        || die 20 "Failed to update repository in $SRC_DIR."
-    else
-      log "Cloning $REPO_URL into $SRC_DIR..."
-      rm -rf "$SRC_DIR"
-      git clone --depth 1 "$REPO_URL" "$SRC_DIR" >&2 \
-        || die 20 "Failed to clone $REPO_URL (check network/proxy)."
-    fi
-  else
-    log "git not found; downloading source archive from $TARBALL_URL..."
-    TMP_WORK="$(mktemp -d)"
-    trap 'rm -rf "$TMP_WORK"' EXIT
-    ARCHIVE_FILE="$TMP_WORK/main.tar.gz"
-    EXTRACT_DIR="$TMP_WORK/extract"
-    mkdir -p "$EXTRACT_DIR"
-    if command -v curl >/dev/null 2>&1; then
-      curl -fsSL "$TARBALL_URL" -o "$ARCHIVE_FILE" >&2 \
-        || die 20 "Failed to download $TARBALL_URL (check network/proxy)."
-    elif command -v wget >/dev/null 2>&1; then
-      wget -qO "$ARCHIVE_FILE" "$TARBALL_URL" >&2 \
-        || die 20 "Failed to download $TARBALL_URL (check network/proxy)."
-    else
-      die 20 "Neither git, curl, nor wget is installed; cannot download let-dot-watch."
-    fi
-    tar -xzf "$ARCHIVE_FILE" -C "$EXTRACT_DIR" >&2 \
-      || die 20 "Failed to extract $TARBALL_URL."
-    EXTRACTED_ROOT=""
-    for candidate in "$EXTRACT_DIR"/*; do
-      if [[ -d "$candidate" ]] && is_repo_dir "$candidate"; then
-        EXTRACTED_ROOT="$candidate"
-        break
-      fi
-    done
-    if [[ -z "$EXTRACTED_ROOT" ]]; then
-      die 20 "Downloaded archive did not contain a valid let-dot-watch pyproject.toml."
-    fi
-    rm -rf "$SRC_DIR"
-    mv "$EXTRACTED_ROOT" "$SRC_DIR"
-    rm -rf "$TMP_WORK"
-    trap - EXIT
-  fi
+# Remote source is managed by uv. Never reset or remove a previous source directory.
+REMOTE_SOURCE="$TARBALL_URL"
+if [[ -n "${LET_DOT_WATCH_REPO_URL:-}" ]]; then
+  REMOTE_SOURCE="git+$REPO_URL@main"
+fi
+if [[ -z "$SRC_DIR" && "$REMOTE_SOURCE" != https://* && "$REMOTE_SOURCE" != git+https://* ]]; then
+  die 40 "Remote source must use HTTPS."
 fi
 
 # 2. Ensure uv is installed.
@@ -192,14 +158,19 @@ if [[ "${LET_DOT_WATCH_INSTALL_LOGIN:-1}" != "0" ]]; then
   EXTRAS+=("login")
 fi
 
-SPEC="$SRC_DIR"
+SUFFIX=""
 if [[ ${#EXTRAS[@]} -gt 0 ]]; then
   EXTRAS_CSV="$(IFS=,; echo "${EXTRAS[*]}")"
-  SPEC="${SRC_DIR}[${EXTRAS_CSV}]"
+  SUFFIX="[${EXTRAS_CSV}]"
+fi
+if [[ -n "$SRC_DIR" ]]; then
+  SPEC="${SRC_DIR}${SUFFIX}"
+else
+  SPEC="let-dot-watch${SUFFIX} @ $REMOTE_SOURCE"
 fi
 
-log "Installing let-dot-watch via uv tool install (${SPEC})..."
-uv tool install --force --python 3.12 "$SPEC" >&2 \
+log "Installing let-dot-watch via uv tool install..."
+uv tool install --force --refresh-package let-dot-watch --python 3.12 "$SPEC" >&2 \
   || die 20 "uv tool install failed (if in mainland China, set UV_DEFAULT_INDEX or HTTP_PROXY/HTTPS_PROXY)."
 
 # 5. Locate installed CLI binary and hand off cleanly to bootstrap.
@@ -228,5 +199,5 @@ if [[ "${LET_DOT_WATCH_INSTALL_LOGIN:-1}" == "0" ]]; then
   BOOTSTRAP_ARGS+=(--no-install-browser)
 fi
 
-log "Handing off to: $LET_DOT_WATCH_BIN ${BOOTSTRAP_ARGS[*]} $*"
+log "Handing off to: $LET_DOT_WATCH_BIN bootstrap"
 exec "$LET_DOT_WATCH_BIN" "${BOOTSTRAP_ARGS[@]}" ${1+"$@"}
