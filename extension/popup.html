@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>交给 Dot</title>
+    <style>
+      body { font: 14px/1.5 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; width: 300px; margin: 12px; color: #1f2328; }
+      h1 { font-size: 16px; margin: 0 0 8px; }
+      button { width: 100%; padding: 10px; border: 0; border-radius: 8px; font-size: 15px; cursor: pointer; background: #1f6feb; color: #fff; }
+      button:disabled { background: #8c959f; cursor: default; }
+      button.secondary { background: #eaeef2; color: #1f2328; padding: 6px; font-size: 13px; }
+      #status { min-height: 22px; margin: 8px 0; word-break: break-all; }
+      .ok { color: #1a7f37; } .err { color: #cf222e; } .busy { color: #9a6700; }
+      details { margin-top: 8px; } summary { cursor: pointer; color: #57606a; }
+      label { display: block; margin-top: 8px; font-size: 12px; color: #57606a; }
+      input { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #d0d7de; border-radius: 6px; }
+      #url { font-size: 12px; color: #57606a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 8px; }
+    </style>
+  </head>
+  <body>
+    <h1>交给 Dot</h1>
+    <div id="url">读取当前页面…</div>
+    <button id="send" disabled>交给 Dot</button>
+    <div id="status" role="status" aria-live="polite"></div>
+    <details id="settings">
+      <summary>设置（首次使用请填写）</summary>
+      <label for="server">let-dot-watch 地址（例如 http://192.168.1.10:8000）</label>
+      <input id="server" type="url" placeholder="http://127.0.0.1:8000" autocomplete="off" />
+      <label for="key">ingest.key（只能提交链接，不能读取内容）</label>
+      <input id="key" type="password" placeholder="let-dot-watch setup 输出的 ingest.key" autocomplete="off" />
+      <p><button id="save" class="secondary">保存</button></p>
+    </details>
+    <script src="popup.js"></script>
+  </body>
+</html>

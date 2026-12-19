@@ -1,0 +1,91 @@
+# let-dot-watch — NAS one-command deployment.
+# Target: Beelink ME mini (零刻 ME mini, Intel N200 4C/4T + 12GB RAM); also fits any N100 4C box.
+#
+#   docker compose -f docker/compose.yml run --rm -it let-dot-watch let-dot-watch setup --dot   # 1) init /data + keys
+#   docker compose -f docker/compose.yml --profile dot up -d                    # 2) start let-dot-watch + mcp-tunnel
+#   docker compose -f docker/compose.yml exec let-dot-watch let-dot-watch doctor                 # 3) all green?
+#
+# Without ChatGPT Dot, drop `--profile dot` to run only the main service.
+# Everything persistent lives in ONE volume: ./data -> /data
+# (let-dot-watch.db, models/, cache/, secrets/ (0600), profiles/).
+
+name: let-dot-watch
+
+services:
+  let-dot-watch:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        INSTALL_ASR: "${LET_DOT_WATCH_INSTALL_ASR:-1}"
+        INSTALL_LOGIN: "${LET_DOT_WATCH_INSTALL_LOGIN:-1}"
+        LET_DOT_WATCH_UID: "${LET_DOT_WATCH_UID:-1000}"
+        LET_DOT_WATCH_GID: "${LET_DOT_WATCH_GID:-1000}"
+        UV_DEFAULT_INDEX: "${UV_DEFAULT_INDEX:-}"
+        PLAYWRIGHT_DOWNLOAD_HOST: "${PLAYWRIGHT_DOWNLOAD_HOST:-}"
+    image: let-dot-watch:local
+    restart: unless-stopped
+    init: false # tini is the entrypoint
+    ports:
+      # Default: loopback only. For LAN/Tailscale access set e.g. LET_DOT_WATCH_BIND=192.168.1.10:8000
+      - "${LET_DOT_WATCH_BIND:-127.0.0.1:8000}:8000"
+    volumes:
+      - ./data:/data
+    environment:
+      LET_DOT_WATCH_DATA_DIR: /data
+      LET_DOT_WATCH_PUBLIC_BASE_URL: "${LET_DOT_WATCH_PUBLIC_BASE_URL:-}"
+      LET_DOT_WATCH_ENABLE_ASR_WARMUP: "${LET_DOT_WATCH_ENABLE_ASR_WARMUP:-1}"
+      # Opt-in for transparent-proxy routers (Clash/Mihomo Fake-IP 198.18.0.0/15) on HTTPS DNS hosts only.
+      LET_DOT_WATCH_ALLOW_FAKE_IP_PROXY: "${LET_DOT_WATCH_ALLOW_FAKE_IP_PROXY:-0}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    shm_size: "256m" # on-demand Chromium during QR login (0 idle processes)
+    # ~0.5 GB resident ASR + ~0.3 GB on-demand Chromium + headroom; 12GB ME mini has plenty.
+    mem_limit: "${LET_DOT_WATCH_MEM_LIMIT:-3g}"
+    cpus: "${LET_DOT_WATCH_CPUS:-4}"
+
+  mcp-tunnel:
+    profiles: ["dot"]
+    image: ghcr.io/openai/tunnel-client:v0.0.23@sha256:6142bf2ce43d806076f2feaeb1517c526117febd68a6b458b7b9dc9d3225a1b7
+    user: "${LET_DOT_WATCH_UID:-1000}:${LET_DOT_WATCH_GID:-1000}"
+    command:
+      - --control-plane.api-key=file:/run/secrets/openai.key
+    restart: unless-stopped
+    depends_on:
+      let-dot-watch:
+        condition: service_healthy
+    # Non-secret CONTROL_PLANE_TUNNEL_ID lives in 0600 ./data/secrets/tunnel.env.
+    # Both API keys are read directly from read-only 0600 secret files (never in env vars or CLI args).
+    env_file:
+      - path: ./data/secrets/tunnel.env
+        required: false
+    environment:
+      MCP_SERVER_URL: http://let-dot-watch:8000/mcp/
+      MCP_OAUTH_DISCOVERY: disabled
+      MCP_EXTRA_HEADERS: "X-API-Key: file:/run/secrets/mcp.key"
+      HEALTH_LISTEN_ADDR: 0.0.0.0:8080
+    volumes:
+      - type: bind
+        source: ./data/secrets/openai.key
+        target: /run/secrets/openai.key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/secrets/mcp.key
+        target: /run/secrets/mcp.key
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "/usr/bin/tunnel-client", "health", "--port", "8080", "--require-control-plane-poll"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 45s
+    # No published ports: the tunnel dials out to OpenAI; health is probed in-network.

@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "交给 Dot（let-dot-watch）",
+  "short_name": "交给 Dot",
+  "version": "1.0.0",
+  "description": "一键把当前 YouTube / B 站 / 小红书 / 抖音页面交给 NAS 上的 let-dot-watch，完整出稿后由 ChatGPT Dot 主动找你聊。",
+  "action": {
+    "default_title": "交给 Dot",
+    "default_popup": "popup.html"
+  },
+  "permissions": ["activeTab", "storage"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "minimum_chrome_version": "116"
+}
