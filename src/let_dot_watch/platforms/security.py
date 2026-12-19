@@ -689,7 +689,9 @@ def safe_fchmod(fd: int, mode: int) -> None:
         if (mode & 0o077) == 0:
             _apply_windows_private_dacl_fd(fd)
     else:
-        os.fchmod(fd, mode)
+        fchmod = getattr(os, "fchmod", None)
+        if callable(fchmod):
+            fchmod(fd, mode)
 
 
 def ensure_private_dir(path: Path) -> None:

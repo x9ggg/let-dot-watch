@@ -232,8 +232,30 @@ def test_open_nofollow_readonly_rejects_windows_reparse_points_and_uses_o_binary
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sample = tmp_path / "media.bin"
-    sample.write_bytes(b"hello-media")
+    payload = b"hello\r\n\x1amedia"
+    sample.write_bytes(payload)
 
+    # 0. On real Windows, verify native Win32 CreateFileW binary read & NTFS junction rejection.
+    if sys.platform == "win32":
+        fd_real = _open_nofollow_readonly(sample)
+        try:
+            assert os.read(fd_real, 64) == payload
+        finally:
+            os.close(fd_real)
+
+        target_dir = tmp_path / "target_dir"
+        target_dir.mkdir()
+        junction_dir = tmp_path / "junction_dir"
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction_dir), str(target_dir)],
+            check=True,
+            capture_output=True,
+        )
+        with pytest.raises(TOCTOUError):
+            _open_nofollow_readonly(junction_dir)
+
+    # Emulated Windows fallback (os.name == "nt" without native win32 CreateFileW branch).
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(os, "name", "nt")
 
     # 1. Reparse point rejected via lstat before os.open.
@@ -575,7 +597,7 @@ async def test_auth_manager_passes_browser_mode_and_escapes_youtube_oauth_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _install_fake_playwright(monkeypatch)
-    data_dir = tmp_path / "hub & <test>"
+    data_dir = tmp_path / "hub & 'test'"
     cfg = Settings(
         data_dir=data_dir,
         youtube_oauth_client_id="client-123.apps.googleusercontent.com",
@@ -619,7 +641,8 @@ async def test_auth_manager_passes_browser_mode_and_escapes_youtube_oauth_path(
             )
             assert resp.status_code == 200
             assert "/data/secrets/" not in resp.text
-            assert "hub &amp; &lt;test&gt;" in resp.text
+            assert "hub &amp; &#x27;test&#x27;" in resp.text
+            assert "hub & 'test'" not in resp.text
             assert "ya29.test" not in resp.text
             assert "1//refresh-test" not in resp.text
 

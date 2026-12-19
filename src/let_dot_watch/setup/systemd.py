@@ -65,7 +65,7 @@ def render_let_dot_watch_unit(opts: UnitOptions) -> str:
         raise ValueError("port 超出范围")
     exec_start = shlex.join(
         [
-            _check("let_dot_watch_bin", str(opts.let_dot_watch_bin)),
+            _check("let_dot_watch_bin", opts.let_dot_watch_bin.as_posix()),
             "serve",
             "--host",
             _check("host", opts.host),
@@ -73,7 +73,7 @@ def render_let_dot_watch_unit(opts: UnitOptions) -> str:
             str(opts.port),
         ]
     )
-    data = _check("data_dir", str(opts.data_dir))
+    data = _check("data_dir", opts.data_dir.as_posix())
     return f"""[Unit]
 Description=let-dot-watch personal content station (FastAPI + MCP + in-process pipeline)
 After=network-online.target
@@ -108,8 +108,8 @@ WantedBy=multi-user.target
 
 
 def render_tunnel_unit(opts: UnitOptions) -> str:
-    data = _check("data_dir", str(opts.data_dir))
-    tunnel_bin = shlex.quote(_check("tunnel_bin", str(opts.tunnel_bin)))
+    data = _check("data_dir", opts.data_dir.as_posix())
+    tunnel_bin = shlex.quote(_check("tunnel_bin", opts.tunnel_bin.as_posix()))
     return f"""[Unit]
 Description=OpenAI tunnel-client for let-dot-watch MCP ({TUNNEL_IMAGE.split("@")[0]})
 After=network-online.target {LET_DOT_WATCH_UNIT}
@@ -146,7 +146,7 @@ def render_user_let_dot_watch_unit(opts: UnitOptions) -> str:
         raise ValueError("port 超出范围")
     exec_start = _systemd_exec_join(
         [
-            _check("let_dot_watch_bin", str(opts.let_dot_watch_bin)),
+            _check("let_dot_watch_bin", opts.let_dot_watch_bin.as_posix()),
             "serve",
             "--host",
             _check("host", opts.host),
@@ -154,7 +154,7 @@ def render_user_let_dot_watch_unit(opts: UnitOptions) -> str:
             str(opts.port),
         ]
     )
-    data = _check("data_dir", str(opts.data_dir))
+    data = _check("data_dir", opts.data_dir.as_posix())
     return f"""[Unit]
 Description=let-dot-watch personal content station (user service)
 After=network-online.target
@@ -183,7 +183,7 @@ def render_user_tunnel_unit(opts: UnitOptions) -> str:
         raise ValueError("port 超出范围")
     if not 1 <= opts.tunnel_health_port <= 65535:
         raise ValueError("tunnel_health_port 超出范围")
-    data = _check("data_dir", str(opts.data_dir))
+    data = _check("data_dir", opts.data_dir.as_posix())
     host = _check("host", opts.host)
     connect_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
     mcp_url = f"http://{connect_host}:{opts.port}/mcp/"
@@ -192,7 +192,7 @@ def render_user_tunnel_unit(opts: UnitOptions) -> str:
     openai_key = f"{data}/secrets/openai.key"
     exec_start = _systemd_exec_join(
         [
-            _check("tunnel_bin", str(opts.tunnel_bin)),
+            _check("tunnel_bin", opts.tunnel_bin.as_posix()),
             "run",
             f"--control-plane.api-key=file:{openai_key}",
         ]

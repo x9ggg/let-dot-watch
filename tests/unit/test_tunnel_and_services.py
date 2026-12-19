@@ -8,7 +8,7 @@ import plistlib
 import stat
 import xml.etree.ElementTree as ET
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import httpx
@@ -289,8 +289,10 @@ def test_install_native_binary_rejects_zip_slip_symlink_duplicate_and_oversized(
     with pytest.raises(TunnelInstallError, match="绝对路径"):
         _run_bad_zip(abs_zip, tmp_path / "d2")
 
-    # 3. Backslash path
-    backslash_zip = _make_zip([("tunnel-client", b"ok"), (r"sub\evil.txt", b"evil")])
+    # 3. Backslash path (bypass ZipInfo.__init__ os.sep normalization on Windows)
+    bs_info = zipfile.ZipInfo("placeholder")
+    bs_info.filename = r"sub\evil.txt"
+    backslash_zip = _make_zip([("tunnel-client", b"ok"), (bs_info, b"evil")])
     with pytest.raises(TunnelInstallError, match="反斜杠"):
         _run_bad_zip(backslash_zip, tmp_path / "d3")
 
@@ -356,8 +358,12 @@ def test_render_tunnel_profile_spaces_cjk_and_windows_paths() -> None:
     mac_yaml = render_tunnel_profile(
         tunnel_id="tunnel_01abc",
         mcp_url="http://127.0.0.1:8000/mcp/",
-        openai_key_path=Path("/Users/张三/Library/Application Support/let-dot-watch/secrets/openai.key"),
-        mcp_key_path=Path("/Users/张三/Library/Application Support/let-dot-watch/secrets/mcp.key"),
+        openai_key_path=PurePosixPath(
+            "/Users/张三/Library/Application Support/let-dot-watch/secrets/openai.key"
+        ),
+        mcp_key_path=PurePosixPath(
+            "/Users/张三/Library/Application Support/let-dot-watch/secrets/mcp.key"
+        ),
         health_addr="127.0.0.1:8080",
     )
     assert 'tunnel-id: "tunnel_01abc"' in mac_yaml
@@ -375,8 +381,12 @@ def test_render_tunnel_profile_spaces_cjk_and_windows_paths() -> None:
     win_yaml = render_tunnel_profile(
         tunnel_id="tunnel_win99",
         mcp_url="http://127.0.0.1:8000/mcp/",
-        openai_key_path=Path(r"C:\Users\张三\AppData\Local\let-dot-watch\secrets\openai.key"),
-        mcp_key_path=Path(r"C:\Users\张三\AppData\Local\let-dot-watch\secrets\mcp.key"),
+        openai_key_path=PureWindowsPath(
+            r"C:\Users\张三\AppData\Local\let-dot-watch\secrets\openai.key"
+        ),
+        mcp_key_path=PureWindowsPath(
+            r"C:\Users\张三\AppData\Local\let-dot-watch\secrets\mcp.key"
+        ),
         health_addr="127.0.0.1:8080",
     )
     # Backslashes must be JSON-escaped inside YAML double-quoted scalars

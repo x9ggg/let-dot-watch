@@ -18,10 +18,12 @@ import tempfile
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath
 from typing import Final, Literal
 
 import httpx
+
+from let_dot_watch.platforms.security import atomic_write_private
 
 # --------------------------------------------------------------------------------------
 # Pinned official image & native release assets (SPEC §2.2). Never float to `latest`.
@@ -521,8 +523,8 @@ def render_tunnel_profile(
     *,
     tunnel_id: str,
     mcp_url: str,
-    openai_key_path: Path,
-    mcp_key_path: Path,
+    openai_key_path: Path | PurePath,
+    mcp_key_path: Path | PurePath,
     health_addr: str = f"127.0.0.1:{TUNNEL_HEALTH_PORT}",
 ) -> str:
     """Render a cross-platform `tunnel.yaml` profile using JSON-escaped YAML scalars.
@@ -555,27 +557,8 @@ def render_tunnel_profile(
 
 
 def write_secret_file(path: Path, content: str) -> None:
-    """Atomically write `content` with mode 0600 on POSIX (Windows-safe)."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    fd_open = True
-    try:
-        fchmod = getattr(os, "fchmod", None)
-        if callable(fchmod):
-            fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fd_open = False
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        if fd_open:
-            os.close(fd)
-        Path(tmp).unlink(missing_ok=True)
-        raise
-    if os.name == "posix":
-        os.chmod(path, 0o600)
+    """Atomically write `content` with strict private permissions (POSIX 0600 / Windows DACL)."""
+    atomic_write_private(path, content.encode("utf-8"), mode=0o600)
 
 
 def read_env_file(path: Path) -> dict[str, str]:
