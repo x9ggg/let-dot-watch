@@ -84,6 +84,8 @@ def test_dot_prompt_template_completeness_without_scoring() -> None:
     for forbidden in ("save_evaluation", "10 分制", "8–10 分", "5–7 分", "1–4 分"):
         assert forbidden not in prompt
     assert not dot_prompt_is_complete(prompt + "\nsave_evaluation\n")
+    # Standalone DOT_PROMPT.md stays byte-for-byte in sync with render_dot_prompt()
+    assert (REPO_ROOT / "DOT_PROMPT.md").read_text(encoding="utf-8") == render_dot_prompt()
 
 
 async def test_probe_tunnel_health_states() -> None:

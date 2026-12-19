@@ -66,7 +66,8 @@ TARBALL_URL="${LET_DOT_WATCH_TARBALL_URL:-https://github.com/x9ggg/let-dot-watch
 DEFAULT_SRC_DIR="${LET_DOT_WATCH_SRC_DIR:-$HOME/.local/share/let-dot-watch-src}"
 
 # Parse flags relevant to pre-bootstrap OS dependency hints (Bash 3.2 safe under set -u).
-WANT_DOT=0
+# Connect to ChatGPT Dot by default; pass `--no-dot` to opt out.
+WANT_DOT=1
 NO_INSTALL_TUNNEL=0
 if [[ $# -gt 0 ]]; then
   for arg in "$@"; do
@@ -217,9 +218,9 @@ if [[ -z "$LET_DOT_WATCH_BIN" ]]; then
   die 20 "let-dot-watch executable not found after uv tool install."
 fi
 
-# Lightweight env switches also skip the matching bootstrap download; they come first so
-# explicit user flags (e.g. --install-model) still win (last flag wins).
-BOOTSTRAP_ARGS=(bootstrap --non-interactive)
+# Default to `--dot` and lightweight env switches first so explicit user flags
+# (e.g. `--no-dot`, `--install-model`) still win (Click/Typer last-flag-wins).
+BOOTSTRAP_ARGS=(bootstrap --non-interactive --dot)
 if [[ "${LET_DOT_WATCH_INSTALL_ASR:-1}" == "0" ]]; then
   BOOTSTRAP_ARGS+=(--no-install-model)
 fi

@@ -19,14 +19,14 @@
 
 所有安装脚本都会把自身日志与子进程输出重定向到 `stderr`，当携带 `--json` / `-Json` 时，`stdout` 保持 **100% 纯 JSON**，便于 Agent 直接解析验收。
 
-### 1. macOS / Linux（无需 `sudo`）
+### 1. macOS / Linux（默认接入 ChatGPT Dot，无需 `sudo`）
 
 ```bash
-# 远程一键安装（Agent 推荐加 --json；如需对接 ChatGPT Dot 再加 --dot）
+# 远程一键安装（默认启用 --dot；Agent 推荐加 --json）
 curl -fsSL https://raw.githubusercontent.com/x9ggg/let-dot-watch/main/scripts/install.sh | bash -s -- --json
 
-# 接入 ChatGPT Dot 时：
-curl -fsSL https://raw.githubusercontent.com/x9ggg/let-dot-watch/main/scripts/install.sh | bash -s -- --dot --json
+# 如暂不接入 ChatGPT Dot，追加 --no-dot：
+curl -fsSL https://raw.githubusercontent.com/x9ggg/let-dot-watch/main/scripts/install.sh | bash -s -- --no-dot --json
 
 # 若已在克隆好的仓库根目录中：
 bash scripts/install.sh --json
@@ -37,19 +37,19 @@ bash scripts/install.sh --json
 > sudo apt-get update && sudo apt-get install -y ffmpeg xvfb
 > ```
 
-### 2. Windows（PowerShell 5.1 & 7+，无需管理员权限、无需预先装 Git）
+### 2. Windows（PowerShell 5.1 & 7+，默认接入 ChatGPT Dot，无需管理员权限、无需预先装 Git）
 
 ```powershell
-# 人类最简一行安装：
+# 人类最简一行安装（默认接入 ChatGPT Dot）：
 irm https://raw.githubusercontent.com/x9ggg/let-dot-watch/main/scripts/install.ps1 | iex
 
-# Agent 推荐（带 -Json 获取结构化验收结果；如需对接 Dot 追加 -Dot）：
+# Agent 推荐（默认接入 ChatGPT Dot，带 -Json 获取结构化验收结果；如暂不接入追加 -NoDot）：
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/x9ggg/let-dot-watch/main/scripts/install.ps1))) -Json
 
 # 若已在克隆好的仓库根目录中：
 .\scripts\install.ps1 -Json
-# 接入 ChatGPT Dot 时：
-.\scripts\install.ps1 -Dot -Json
+# 如暂不接入 ChatGPT Dot：
+.\scripts\install.ps1 -NoDot -Json
 ```
 
 ### 3. NAS Docker Compose 部署
@@ -66,6 +66,7 @@ docker compose -f docker/compose.yml exec let-dot-watch let-dot-watch doctor --j
 
 | 需求 | 参数 / 环境变量 |
 |---|---|
+| 跳过接入 ChatGPT Dot（仅本机模式） | `--no-dot`（PowerShell：`-NoDot`）；安装脚本默认开启 `--dot` |
 | 指定数据目录 | `--data-dir <PATH>`（PowerShell：`-DataDir <PATH>`）或 `LET_DOT_WATCH_DATA_DIR` |
 | 指定监听地址/端口 | `--host 127.0.0.1 --port 8000`（PowerShell：`-Port 8000`）或 `LET_DOT_WATCH_HOST` / `LET_DOT_WATCH_PORT` |
 | 跳过离线语音模型下载 | `--no-install-model`（PowerShell：`-NoModel`）；安装前设 `LET_DOT_WATCH_INSTALL_ASR=0` 会同时跳过 `asr` 扩展与模型下载 |

@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [switch]$Dot,
+    [switch]$NoDot,
     [switch]$Json,
     [switch]$NoStart,
     [switch]$NoModel,
@@ -348,7 +349,12 @@ if (-not [string]::IsNullOrWhiteSpace($DataDir)) {
     $bootstrapArgs.Add("--data-dir")
     $bootstrapArgs.Add($DataDir)
 }
-if ($Dot) { $bootstrapArgs.Add("--dot") }
+$hasExplicitNoDot = [bool]$NoDot -or ($ExtraArgs -and ($ExtraArgs -contains "--no-dot"))
+if ($hasExplicitNoDot -and -not $Dot) {
+    $bootstrapArgs.Add("--no-dot")
+} else {
+    $bootstrapArgs.Add("--dot")
+}
 if ($Json) { $bootstrapArgs.Add("--json") }
 if ($NoStart) { $bootstrapArgs.Add("--no-start") }
 if ($NoModel -or $env:LET_DOT_WATCH_INSTALL_ASR -eq "0") { $bootstrapArgs.Add("--no-install-model") }
