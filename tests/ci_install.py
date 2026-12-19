@@ -69,7 +69,7 @@ def service_diagnostics(step: dict[str, Any]) -> None:
     data = Path(os.environ["LET_DOT_WATCH_DATA_DIR"])
     print(f"Service: step elapsed {step['duration_ms']}ms, registered={bool(step.get('data'))}")
     # InteractiveToken is the task XML logon type, not a credential value.
-    detail = step["detail"].replace("InteractiveToken", "interactive logon")
+    detail = step["detail"].replace("InteractiveToken", "interactive logon").replace("::", ": ")
     lines = detail.splitlines()
     if sys.platform == "linux":
         for args in (
@@ -95,7 +95,7 @@ def service_diagnostics(step: dict[str, Any]) -> None:
         ):
             result = subprocess.run(args, capture_output=True, timeout=15)
             lines.extend(result.stdout.decode(errors="replace").splitlines())
-    else:
+    elif step.get("data"):
         if os.name == "nt":
             result = subprocess.run(
                 [
@@ -123,7 +123,9 @@ def service_diagnostics(step: dict[str, Any]) -> None:
             )
 
     for line in dict.fromkeys(lines):
-        if re.search(r"secret|cookie|token|password|key|authorization|https://|sk-|::", line, re.I):
+        if not line.strip() or re.search(
+            r"secret|cookie|token|password|key|authorization|https://|sk-|::", line, re.I
+        ):
             continue
         if line in detail or re.search(
             r"error|exception|failed|denied|not found|status=|state=|result=|失败|未在", line, re.I

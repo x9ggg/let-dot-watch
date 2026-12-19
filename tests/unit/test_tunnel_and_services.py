@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import io
 import os
 import plistlib
@@ -657,7 +658,13 @@ def test_windows_task_service_manager_lifecycle_mocked_schtasks(
     assert any(c[:4] == ["schtasks.exe", "/Create", "/TN", TUNNEL_TASK] for c in calls)
     ns = {"t": TASK_XML_NAMESPACE}
     for task in ("server", "tunnel"):
-        xml = ET.parse(spec.data_dir / "bin" / f"{task}-task.xml")
+        task_bytes = (spec.data_dir / "bin" / f"{task}-task.xml").read_bytes()
+        assert task_bytes.startswith(codecs.BOM_UTF16_LE)
+        assert 'encoding="UTF-16"' in task_bytes.decode("utf-16").splitlines()[0]
+        xml = ET.fromstring(task_bytes)
+        launcher = (spec.data_dir / "bin" / f"run-{task}.ps1").read_bytes()
+        assert launcher.startswith(codecs.BOM_UTF8)
+        assert str(spec.data_dir) in launcher.decode("utf-8-sig")
         assert xml.findtext("t:Principals/t:Principal/t:UserId", namespaces=ns) == sid
         assert xml.findtext("t:Triggers/t:LogonTrigger/t:UserId", namespaces=ns) == sid
 

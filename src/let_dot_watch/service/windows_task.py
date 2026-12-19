@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Final, Literal
@@ -200,7 +201,7 @@ def render_task_xml(
 
     ET.indent(root, space="  ")
     body = ET.tostring(root, encoding="unicode")
-    return f'<?xml version="1.0" encoding="UTF-8"?>\n{body}\n'
+    return f'<?xml version="1.0" encoding="UTF-16"?>\n{body}\n'
 
 
 def _schtasks_is_running(stdout: str) -> bool:
@@ -253,8 +254,11 @@ class WindowsTaskServiceManager:
             launcher_script=script_path,
             user_id=self._user_id,
         )
-        atomic_write_bytes(script_path, script_text.encode("utf-8"), mode=0o644)
-        atomic_write_bytes(xml_path, xml_text.encode("utf-8"), mode=0o644)
+        # Windows PowerShell 5.1 needs a BOM for UTF-8, and schtasks /XML
+        # consumes a UTF-16LE document with a matching encoding declaration.
+        atomic_write_bytes(script_path, script_text.encode("utf-8-sig"), mode=0o644)
+        xml_bytes = codecs.BOM_UTF16_LE + xml_text.encode("utf-16-le")
+        atomic_write_bytes(xml_path, xml_bytes, mode=0o644)
 
         res = self._runner(
             ["schtasks.exe", "/Create", "/TN", task_name, "/XML", str(xml_path), "/F"]
