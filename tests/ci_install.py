@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -63,6 +64,66 @@ def verify_install(report: dict[str, Any], platform: str, data: Path) -> None:
     print("Verified fresh storage, FFmpeg, SenseVoice, Chromium, tunnel-client and local service")
 
 
+def service_diagnostics(step: dict[str, Any]) -> None:
+    """Show native startup failures before uninstall, never dump complete service logs."""
+    data = Path(os.environ["LET_DOT_WATCH_DATA_DIR"])
+    lines = [step["detail"]]
+    if sys.platform == "linux":
+        for args in (
+            [
+                "systemctl",
+                "--user",
+                "show",
+                "let-dot-watch.service",
+                "-p",
+                "LoadState,ActiveState,SubState,Result,ExecMainStatus",
+            ],
+            [
+                "journalctl",
+                "--user",
+                "-u",
+                "let-dot-watch.service",
+                "-n",
+                "40",
+                "-o",
+                "cat",
+                "--no-pager",
+            ],
+        ):
+            result = subprocess.run(args, capture_output=True, timeout=15)
+            lines.extend(result.stdout.decode(errors="replace").splitlines())
+    else:
+        if os.name == "nt":
+            result = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-Command",
+                    r"(Get-ScheduledTaskInfo -TaskPath '\let-dot-watch\' -TaskName Server).LastTaskResult",
+                ],
+                capture_output=True,
+                timeout=15,
+            )
+            if result.stdout.strip().isdigit():
+                print("Scheduled task result:", int(result.stdout))
+        log = data / "logs" / ("server.log" if os.name == "nt" else "server.err.log")
+        if log.is_file():
+            raw = log.read_bytes()
+            lines.extend(
+                raw.decode(
+                    "utf-16" if raw.startswith(b"\xff\xfe") else "utf-8", errors="replace"
+                ).splitlines()[-40:]
+            )
+
+    for line in dict.fromkeys(lines):
+        if re.search(r"secret|cookie|token|password|key|authorization|https://|sk-|::", line, re.I):
+            continue
+        if re.search(
+            r"error|exception|failed|denied|not found|status=|state=|result=|失败|未在", line, re.I
+        ):
+            print("Service:", line[:300])
+
+
 def run_json(label: str, cmd: list[str], cwd: Path, expected: int = 0) -> dict[str, Any]:
     # Do not publish raw logs, JSON, or the data directory as Actions artifacts.
     print(f"Running {label}")
@@ -80,6 +141,8 @@ def run_json(label: str, cmd: list[str], cwd: Path, expected: int = 0) -> dict[s
     require(isinstance(report, dict), f"{label}: expected one JSON object")
     if proc.returncode != expected:
         failed = [s["name"] for s in report.get("steps", []) if s.get("status") == "fail"]
+        if "service" in failed:
+            service_diagnostics(next(s for s in report["steps"] if s["name"] == "service"))
         doctor = report.get("doctor") or report
         checks = [c["id"] for c in doctor.get("checks", []) if c.get("status") == "fail"]
         raise RuntimeError(
