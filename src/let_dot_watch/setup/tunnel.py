@@ -252,11 +252,12 @@ def _atomic_write_file(path: Path, data: bytes, *, mode: int) -> None:
 
 def _validate_zip_member(info: zipfile.ZipInfo) -> tuple[str, ...]:
     """Validate a ZIP member against zip-slip, backslashes, symlinks, and special modes."""
+    raw_name = getattr(info, "orig_filename", info.filename)
     name = info.filename
-    if not name or "\0" in name:
-        raise TunnelInstallError(f"拒绝非法压缩包条目名: {name!r}")
-    if "\\" in name:
-        raise TunnelInstallError(f"拒绝包含反斜杠的压缩包条目: {name}")
+    if not raw_name or not name or "\0" in raw_name or "\0" in name:
+        raise TunnelInstallError(f"拒绝非法压缩包条目名: {raw_name!r}")
+    if "\\" in raw_name or "\\" in name:
+        raise TunnelInstallError(f"拒绝包含反斜杠的压缩包条目: {raw_name}")
     if name.startswith("/") or _WIN_DRIVE_RE.match(name):
         raise TunnelInstallError(f"拒绝绝对路径压缩包条目: {name}")
 

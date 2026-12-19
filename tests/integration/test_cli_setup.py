@@ -215,8 +215,9 @@ def test_systemd_unit_generation(tmp_path: Path) -> None:
 
     written = write_units(tmp_path / "units", opts, with_tunnel=True)
     assert [p.name for p in written] == [LET_DOT_WATCH_UNIT, TUNNEL_UNIT]
-    for p in written:
-        assert stat.S_IMODE(p.stat().st_mode) == 0o644
+    if os.name == "posix":
+        for p in written:
+            assert stat.S_IMODE(p.stat().st_mode) == 0o644
 
     cmds = systemctl_commands(with_tunnel=True)
     assert any("let-dot-watch.service" in c and "let-dot-watch-tunnel.service" in c for c in cmds)
