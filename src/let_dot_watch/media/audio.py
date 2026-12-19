@@ -633,11 +633,14 @@ def _run_ffmpeg_on_verified_fd(
     pre_input_args: Sequence[str],
     post_input_args: Sequence[str],
     timeout_sec: float,
+    verify_after: bool = True,
 ) -> tuple[bytes, bytes, int]:
     """Run FFmpeg directly against an already-verified seekable ``fd`` without touching paths.
 
     Uses FFmpeg's ``-fd 0 -i fd:`` protocol (with ``/dev/fd/<fd>`` fallback on FFmpeg <6)
-    and re-hashes the open ``fd`` after exit to catch concurrent in-place mutations.
+    and re-hashes the open ``fd`` after exit (unless ``verify_after=False`` for a batched
+    caller that performs a single post-batch ``_verify_fd_integrity_after_run``) to catch
+    concurrent in-place mutations.
     """
     os.lseek(fd, 0, os.SEEK_SET)
     cmd = [
@@ -693,7 +696,7 @@ def _run_ffmpeg_on_verified_fd(
         except subprocess.TimeoutExpired as exc:
             raise FFmpegError(f"FFmpeg timed out after {timeout_sec}s") from exc
 
-    if proc.returncode == 0:
+    if proc.returncode == 0 and verify_after:
         _verify_fd_integrity_after_run(fd, initial_st, expected_sha256)
     return proc.stdout, proc.stderr, proc.returncode
 

@@ -30,6 +30,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
@@ -42,7 +43,7 @@ from let_dot_watch.config import SecretStore, Settings
 from let_dot_watch.db import Database, LeaseConflictError
 from let_dot_watch.filter import compute_text_fingerprint, evaluate_prefilter
 from let_dot_watch.mcp.delivery import OutboxDeliveryWorker, build_item_ready_payload
-from let_dot_watch.mcp.tools import EncodedFrame
+from let_dot_watch.mcp.tools import EncodedFrame, FrameBatch
 from let_dot_watch.media.asr import (
     ASRBackend,
     ChunkedTranscriber,
@@ -52,10 +53,12 @@ from let_dot_watch.media.asr import (
 )
 from let_dot_watch.media.audio import VerifiedFileMeta, stat_local_file
 from let_dot_watch.media.frames import (
+    IMAGE_FIRST_CONTENT_KINDS,
     MAX_FRAMES_PER_CALL,
     VideoshotGrid,
     async_extract_video_frames_ffmpeg,
     crop_bilibili_videoshot_frames,
+    item_duration_ms,
     normalize_image_bytes,
     select_even_timestamps_ms,
 )
@@ -108,8 +111,10 @@ MAX_MEDIA_DOWNLOAD_BYTES: Final[int] = 512 * 1024 * 1024
 MAX_JOB_ATTEMPTS: Final[int] = 3
 JOB_RETRY_BASE_SEC: Final[float] = 15.0
 _SPRITE_INDEX_RE: Final[re.Pattern[str]] = re.compile(r"_sprite_(\d+)\.[^./\\]+$")
+_IMAGE_INDEX_RE: Final[re.Pattern[str]] = re.compile(r"_img_(\d+)\.[^./\\]+$")
 _FRAME_TIMESTAMP_TOLERANCE_MS: Final[int] = 1500
-_IMAGE_FIRST_CONTENT_KINDS: Final[frozenset[str]] = frozenset({"note", "gallery", "article"})
+_IMAGE_FIRST_CONTENT_KINDS: Final[frozenset[str]] = IMAGE_FIRST_CONTENT_KINDS
+DEFAULT_FFMPEG_BATCH_TIMEOUT_SEC: Final[float] = 25.0
 DEFAULT_CDN_USER_AGENT: Final[str] = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -335,6 +340,48 @@ def _sprite_sort_key(asset: Mapping[str, Any]) -> tuple[int, int]:
     return (10**9, asset_id)
 
 
+def _image_asset_sort_key(asset: Mapping[str, Any]) -> tuple[int, int, int]:
+    """Deterministic gallery image ordering independent of ``last_accessed_at`` LRU touches."""
+    meta = _load_json_dict(asset.get("meta_json"))
+    asset_id = int(asset["id"])
+    image_index = meta.get("image_index")
+    if isinstance(image_index, int) and not isinstance(image_index, bool) and image_index >= 0:
+        return (0, image_index, asset_id)
+    match = _IMAGE_INDEX_RE.search(Path(str(asset["path"])).name)
+    if match is not None:
+        return (1, int(match.group(1)), asset_id)
+    ts_ms = meta.get("timestamp_ms")
+    if isinstance(ts_ms, int) and not isinstance(ts_ms, bool) and ts_ms >= 0:
+        return (2, ts_ms, asset_id)
+    return (3, 10**9, asset_id)
+
+
+def _frame_asset_sort_key(asset: Mapping[str, Any]) -> tuple[int, int]:
+    """Deterministic cached frame ordering by timestamp then asset id."""
+    meta = _load_json_dict(asset.get("meta_json"))
+    asset_id = int(asset["id"])
+    ts_ms = meta.get("timestamp_ms")
+    if isinstance(ts_ms, int) and not isinstance(ts_ms, bool) and ts_ms >= 0:
+        return (ts_ms, asset_id)
+    return (10**12, asset_id)
+
+
+def _select_sprite_sheet_indices(total_sheets: int, max_sheets: int) -> list[int]:
+    """Select up to ``max_sheets`` sheet indices covering the entire video timeline."""
+    if total_sheets <= 0 or max_sheets <= 0:
+        return []
+    if total_sheets <= max_sheets:
+        return list(range(total_sheets))
+    if max_sheets == 1:
+        return [0]
+    indices: list[int] = []
+    for i in range(max_sheets):
+        idx = int(Fraction(i * (total_sheets - 1), max_sheets - 1))
+        if not indices or idx != indices[-1]:
+            indices.append(idx)
+    return indices
+
+
 def _is_cover_asset(asset: Mapping[str, Any]) -> bool:
     """Return True if asset metadata explicitly marks it as a cover/thumbnail."""
     meta = _load_json_dict(asset.get("meta_json"))
@@ -342,18 +389,26 @@ def _is_cover_asset(asset: Mapping[str, Any]) -> bool:
 
 
 class PipelineFrameProvider:
-    """Supplies <=6 normalized JPEG frames for MCP ``get_item`` and ``get_frames``.
+    """Supplies up to ``MAX_FRAMES_PER_CALL`` normalized JPEG frames for MCP tools.
 
     Precedence is content-kind aware so a video's cached cover thumbnail never
-    shadows real video frames (Bilibili videoshot sprites or local FFmpeg frames):
+    shadows real video frames (Bilibili videoshot / YouTube storyboard sprites or
+    local FFmpeg frames):
     - ``note`` / ``gallery`` / ``article``: original images/frames -> sprite -> video -> cover.
     - ``video`` (and other timeline media): matching ``frame`` assets -> ``sprite``
-      (multi-sheet videoshot) -> ``video`` (FFmpeg exact PTS) -> ``image``/cover fallback.
+      (multi-sheet storyboard/videoshot) -> ``video`` (FFmpeg exact PTS) -> ``image``/cover fallback.
     """
 
-    def __init__(self, db: Database, *, clock: Callable[[], float] | None = None) -> None:
+    def __init__(
+        self,
+        db: Database,
+        *,
+        clock: Callable[[], float] | None = None,
+        ffmpeg_batch_timeout_sec: float = DEFAULT_FFMPEG_BATCH_TIMEOUT_SEC,
+    ) -> None:
         self._db = db
         self._clock = clock or time.time
+        self._ffmpeg_batch_timeout_sec = ffmpeg_batch_timeout_sec
 
     async def _read_verified_image_asset(
         self,
@@ -385,6 +440,14 @@ class PipelineFrameProvider:
             timestamp_ms=int(meta.get("timestamp_ms", fallback_idx * 1000)),
             source=source,
         )
+        raw_img_idx = meta.get("image_index")
+        image_index: int | None = None
+        if isinstance(raw_img_idx, int) and not isinstance(raw_img_idx, bool) and raw_img_idx >= 0:
+            image_index = raw_img_idx
+        elif asset.get("kind") == "image" and not _is_cover_asset(asset):
+            match = _IMAGE_INDEX_RE.search(path.name)
+            if match is not None:
+                image_index = int(match.group(1))
         await self._db.touch_asset(int(asset["id"]), now=now)
         return EncodedFrame(
             timestamp_ms=norm.timestamp_ms,
@@ -392,6 +455,7 @@ class PipelineFrameProvider:
             width=norm.width,
             height=norm.height,
             source=norm.source,
+            image_index=image_index,
         )
 
     async def _load_image_assets(
@@ -401,7 +465,14 @@ class PipelineFrameProvider:
         limit: int,
         now: float,
         default_source: str | None = None,
-    ) -> list[EncodedFrame]:
+    ) -> FrameBatch:
+        reported_total = 0
+        for asset in assets:
+            meta = _load_json_dict(asset.get("meta_json"))
+            raw_total = meta.get("total_images")
+            if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total > reported_total:
+                reported_total = raw_total
+
         out: list[EncodedFrame] = []
         for idx, asset in enumerate(assets):
             if len(out) >= limit:
@@ -414,7 +485,16 @@ class PipelineFrameProvider:
             )
             if frame is not None:
                 out.append(frame)
-        return out
+
+        total_available = max(len(assets), reported_total) if out else 0
+        truncation_reason: str | None = None
+        if out and total_available > MAX_FRAMES_PER_CALL and len(out) >= MAX_FRAMES_PER_CALL:
+            truncation_reason = "global_frame_limit"
+        return FrameBatch(
+            out,
+            truncation_reason=truncation_reason,
+            total_available=total_available if total_available > 0 else None,
+        )
 
     async def _load_matching_frame_assets(
         self,
@@ -529,18 +609,25 @@ class PipelineFrameProvider:
             img_y_size=int(grid_meta.get("img_y_size", 90)),
             index_sec=index_sec,
         )
-        duration_ms = round(duration_sec * 1000)
-        chosen_ts = (
-            [max(0, int(ts)) for ts in timestamps_ms[:limit]]
-            if timestamps_ms
-            else select_even_timestamps_ms(max(duration_ms, 1000), count=limit)
-        )
+        duration_ms = item_duration_ms(item)
+        chosen_ts: list[int] | None
+        if timestamps_ms is not None:
+            chosen_ts = [max(0, int(ts)) for ts in timestamps_ms[:limit]]
+        elif duration_ms is not None and duration_ms > 0:
+            chosen_ts = select_even_timestamps_ms(duration_ms, count=limit)
+        else:
+            # Unknown duration: let cropper spread evenly across all available sprite tiles
+            # rather than compressing timestamps into the first 1000ms.
+            chosen_ts = None
+        platform = str(item.get("platform") or "").strip().lower()
+        sprite_source = "youtube_storyboard" if platform == "youtube" else "bilibili_videoshot"
         try:
             cropped = crop_bilibili_videoshot_frames(
                 sprite_bytes_list,
                 grid,
                 timestamps_ms=chosen_ts,
                 max_frames=limit,
+                source=sprite_source,
             )
         except Exception as exc:
             log.warning("pipeline.sprite_crop_failed", item_id=item_id, error=repr(exc))
@@ -579,10 +666,10 @@ class PipelineFrameProvider:
                 size=int(asset["size_bytes"]),
                 sha256=str(asset["sha256"]),
             )
-            duration_ms = round(float(item.get("duration_sec") or 0.0) * 1000)
+            duration_ms = item_duration_ms(item) or 0
             chosen_ts = (
                 [max(0, int(ts)) for ts in timestamps_ms[:limit]]
-                if timestamps_ms
+                if timestamps_ms is not None
                 else select_even_timestamps_ms(max(duration_ms, 1000), count=limit)
             )
             try:
@@ -591,6 +678,7 @@ class PipelineFrameProvider:
                     timestamps_ms=chosen_ts,
                     expected_meta=expected_meta,
                     max_frames=limit,
+                    total_timeout_sec=self._ffmpeg_batch_timeout_sec,
                 )
             except Exception as exc:
                 log.warning("pipeline.frame_extract_failed", item_id=item_id, error=repr(exc))
@@ -598,16 +686,19 @@ class PipelineFrameProvider:
             if not extracted:
                 continue
             await self._db.touch_asset(int(asset["id"]), now=now)
-            return [
-                EncodedFrame(
-                    timestamp_ms=f.timestamp_ms,
-                    jpeg_bytes=f.data,
-                    width=f.width,
-                    height=f.height,
-                    source=f.source,
-                )
-                for f in extracted
-            ]
+            return FrameBatch(
+                [
+                    EncodedFrame(
+                        timestamp_ms=f.timestamp_ms,
+                        jpeg_bytes=f.data,
+                        width=f.width,
+                        height=f.height,
+                        source=f.source,
+                    )
+                    for f in extracted
+                ],
+                truncation_reason="time_budget" if getattr(extracted, "timed_out", False) else None,
+            )
         return []
 
     async def __call__(
@@ -625,8 +716,12 @@ class PipelineFrameProvider:
         now = self._clock()
         content_kind = str(item.get("content_kind") or "video").strip().lower()
 
-        frame_assets = [a for a in assets if a["kind"] == "frame"]
-        image_assets = [a for a in assets if a["kind"] == "image"]
+        frame_assets = sorted(
+            (a for a in assets if a["kind"] == "frame"), key=_frame_asset_sort_key
+        )
+        image_assets = sorted(
+            (a for a in assets if a["kind"] == "image"), key=_image_asset_sort_key
+        )
         sprite_assets = [a for a in assets if a["kind"] == "sprite"]
         video_assets = [a for a in assets if a["kind"] == "video"]
 
@@ -1270,6 +1365,7 @@ class Pipeline:
         *,
         role: str | None = None,
     ) -> None:
+        total_images = len(image_urls)
         for idx, img_url in enumerate(image_urls[:MAX_FRAMES_PER_CALL]):
             dest = self._settings.cache_dir / f"item_{item_id}_img_{idx}.img"
             try:
@@ -1278,6 +1374,8 @@ class Pipeline:
                     "dev": dl.dev,
                     "ino": dl.ino,
                     "timestamp_ms": idx * 1000,
+                    "image_index": idx,
+                    "total_images": total_images,
                 }
                 if role is not None:
                     meta_json["role"] = role
@@ -1297,8 +1395,26 @@ class Pipeline:
         if raw.sprite is None:
             return
         headers = {**raw.headers, **raw.sprite.headers}
-        for idx, sprite_url in enumerate(raw.sprite.image_urls[:MAX_SPRITE_SHEETS]):
-            dest = self._settings.cache_dir / f"item_{item_id}_sprite_{idx}.jpg"
+        all_urls = raw.sprite.image_urls
+        selected_indices = _select_sprite_sheet_indices(len(all_urls), MAX_SPRITE_SHEETS)
+        all_index_sec = [ms // 1000 for ms in raw.sprite.timestamps_ms]
+        per_sheet = raw.sprite.cols * raw.sprite.rows
+        if len(selected_indices) == len(all_urls) or not all_index_sec or per_sheet <= 0:
+            remapped_index_sec = all_index_sec
+        else:
+            remapped_index_sec = []
+            for pos, orig_idx in enumerate(selected_indices):
+                start = orig_idx * per_sheet
+                block = all_index_sec[start : start + per_sheet]
+                if not block:
+                    break
+                if pos < len(selected_indices) - 1 and len(block) < per_sheet:
+                    block = [*block, *([block[-1]] * (per_sheet - len(block)))]
+                remapped_index_sec.extend(block)
+
+        for new_idx, orig_idx in enumerate(selected_indices):
+            sprite_url = all_urls[orig_idx]
+            dest = self._settings.cache_dir / f"item_{item_id}_sprite_{new_idx}.jpg"
             try:
                 dl = await self._media_downloader(sprite_url, dest, MAX_IMAGE_BYTES, headers)
                 await self._db.upsert_asset(
@@ -1310,12 +1426,13 @@ class Pipeline:
                     meta_json={
                         "dev": dl.dev,
                         "ino": dl.ino,
-                        "sheet_index": idx,
+                        "sheet_index": new_idx,
+                        "source_sheet_index": orig_idx,
                         "img_x_len": raw.sprite.cols,
                         "img_y_len": raw.sprite.rows,
                         "img_x_size": raw.sprite.frame_width,
                         "img_y_size": raw.sprite.frame_height,
-                        "index_sec": [ms // 1000 for ms in raw.sprite.timestamps_ms],
+                        "index_sec": remapped_index_sec,
                     },
                     now=self._clock(),
                 )

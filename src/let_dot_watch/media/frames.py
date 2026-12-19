@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import io
+import math
 import struct
-from collections.abc import Sequence
+import time
+from bisect import bisect_right
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+from typing import Any
 
 from PIL import Image, ImageOps
 
@@ -19,13 +23,74 @@ from let_dot_watch.media.audio import (
     _hash_fd_from_start,
     _run_ffmpeg_on_verified_fd,
     _stream_fd_to_ffmpeg,
+    _verify_fd_integrity_after_run,
     find_ffmpeg,
     verified_media_fd,
 )
 
-MAX_FRAMES_PER_CALL = 6
+MIN_AUTO_FRAMES = 3
+DEFAULT_UNKNOWN_FRAMES = 6
+MIN_MANUAL_FRAMES = 6
+MAX_FRAMES_PER_CALL = 16
+MAX_FRAME_RESPONSE_BYTES = 6 * 1024 * 1024
 MAX_IMAGE_EDGE = 1280
 DEFAULT_JPEG_QUALITY = 85
+
+# Diminishing-growth duration breakpoints (in ms) mapping video length -> 3..16 auto frames:
+# <1m:3, 1m:4, 3m:5, 5m:6, 8m:7, 10m:8, 15m:9, 20m:10, 30m:11, 45m:12, 60m:13, 90m:14, 120m:15, >=180m:16
+FRAME_THRESHOLDS_MS: tuple[int, ...] = tuple(
+    minutes * 60_000
+    for minutes in (1, 3, 5, 8, 10, 15, 20, 30, 45, 60, 90, 120, 180)
+)
+IMAGE_FIRST_CONTENT_KINDS: frozenset[str] = frozenset({"note", "gallery", "article"})
+
+
+def auto_frame_count(duration_ms: int | None) -> int:
+    """Return dynamic auto-selected frame count (3..16) scaled by video duration.
+
+    Unknown or non-positive durations fall back to ``DEFAULT_UNKNOWN_FRAMES`` (6).
+    """
+    if duration_ms is None or isinstance(duration_ms, bool) or duration_ms <= 0:
+        return DEFAULT_UNKNOWN_FRAMES
+    return min(
+        MAX_FRAMES_PER_CALL,
+        MIN_AUTO_FRAMES + bisect_right(FRAME_THRESHOLDS_MS, int(duration_ms)),
+    )
+
+
+def manual_frame_limit(duration_ms: int | None) -> int:
+    """Return maximum allowed manual ``timestamps_ms`` entries (6..16) for a video."""
+    return min(
+        MAX_FRAMES_PER_CALL,
+        max(MIN_MANUAL_FRAMES, auto_frame_count(duration_ms)),
+    )
+
+
+def item_duration_ms(item: Mapping[str, Any]) -> int | None:
+    """Parse ``duration_sec`` from an item row into positive integer milliseconds, or ``None``."""
+    raw = item.get("duration_sec")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        sec = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(sec) or sec <= 0.0:
+        return None
+    return max(1, round(sec * 1000.0))
+
+
+class FrameList(list["FrameImage"]):
+    """``list[FrameImage]`` carrying optional batch extraction telemetry (e.g. time budget hit)."""
+
+    def __init__(
+        self,
+        items: Sequence[FrameImage] = (),
+        *,
+        timed_out: bool = False,
+    ) -> None:
+        super().__init__(items)
+        self.timed_out = timed_out
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,8 +324,9 @@ def crop_bilibili_videoshot_frames(
     max_frames: int = MAX_FRAMES_PER_CALL,
     max_edge: int = MAX_IMAGE_EDGE,
     quality: int = DEFAULT_JPEG_QUALITY,
+    source: str = "bilibili_videoshot",
 ) -> list[FrameImage]:
-    """Crop up to 6 JPEG frames from Bilibili videoshot sprite sheets (0 video download)."""
+    """Crop up to ``MAX_FRAMES_PER_CALL`` JPEG frames from storyboard/videoshot sprite sheets."""
     cap = max(0, min(max_frames, MAX_FRAMES_PER_CALL))
     if cap == 0 or not sprite_sheets:
         return []
@@ -340,7 +406,7 @@ def crop_bilibili_videoshot_frames(
                     data=jpeg_bytes,
                     width=width,
                     height=height,
-                    source="bilibili_videoshot",
+                    source=source,
                 )
             )
     finally:
@@ -391,15 +457,19 @@ def extract_video_frames_ffmpeg(
     fps: Fraction | None = None,
     ffmpeg_path: str | Path | None = None,
     timeout_sec: float = 60.0,
+    total_timeout_sec: float | None = None,
 ) -> list[FrameImage]:
-    """Extract at most 6 exact-PTS JPEG frames from a verified local video via FFmpeg.
+    """Extract up to ``MAX_FRAMES_PER_CALL`` exact-PTS JPEG frames from a verified local video.
 
     Uses ``fractions.Fraction`` rational PTS conversion (zero float drift) and anti-TOCTOU
     ``O_NOFOLLOW`` + ``fstat`` + SHA-256 verification before and after FFmpeg execution.
+    Prefers seekable verified-fd input (``-ss`` before ``-fd 0 -i fd:``) to avoid re-decoding
+    from ``00:00:00`` for every frame, with automatic fallback to streaming ``pipe:0`` and a
+    single post-batch SHA-256 integrity re-check before returning any frames.
     """
     cap = max(0, min(max_frames, MAX_FRAMES_PER_CALL))
     if cap == 0 or not timestamps_ms:
-        return []
+        return FrameList()
 
     ffmpeg_bin = find_ffmpeg(ffmpeg_path)
     selected_ts = [max(0, int(ts)) for ts in list(timestamps_ms)[:cap]]
@@ -412,7 +482,21 @@ def extract_video_frames_ffmpeg(
         else (expected_meta.sha256 if expected_meta is not None else None)
     )
 
-    frames: list[FrameImage] = []
+    frames = FrameList()
+    deadline = (
+        time.monotonic() + total_timeout_sec
+        if total_timeout_sec is not None and total_timeout_sec > 0
+        else None
+    )
+    post_input_args = [
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "pipe:1",
+    ]
     with verified_media_fd(
         video_path,
         expected_dev=expected_dev,
@@ -428,60 +512,95 @@ def extract_video_frames_ffmpeg(
             if hashed_len != st.st_size:
                 raise TOCTOUError(f"File mutated while hashing before frame extraction: {video_path!r}")
 
+        seekable_supported = True
+        used_seekable_fd = False
+
         for pos in pts_positions:
-            cmd = [
-                ffmpeg_bin,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                "pipe:0",
-                "-ss",
-                pos.ffmpeg_ss,
-                "-frames:v",
-                "1",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "pipe:1",
-            ]
-            stdout, stderr, rc = _stream_fd_to_ffmpeg(
-                fd=fd,
-                expected_size=st.st_size,
-                expected_sha256=baseline_sha256,
-                cmd=cmd,
-                timeout_sec=timeout_sec,
-            )
-            png_bytes = stdout
-            if rc != 0 or not png_bytes:
-                # Non-faststart MP4s (moov at EOF) or containers needing seekable input fail
-                # on pipe:0 (e.g. "partial file", "moov atom not found"); fall back to seekable
-                # verified fd input with post-run fstat + SHA-256 anti-TOCTOU re-verification.
-                fb_stdout, fb_stderr, fb_rc = _run_ffmpeg_on_verified_fd(
-                    fd,
-                    st,
-                    baseline_sha256,
-                    ffmpeg_bin=ffmpeg_bin,
-                    pre_input_args=["-ss", pos.ffmpeg_ss],
-                    post_input_args=[
-                        "-frames:v",
-                        "1",
-                        "-f",
-                        "image2pipe",
-                        "-vcodec",
-                        "png",
-                        "pipe:1",
-                    ],
-                    timeout_sec=timeout_sec,
-                )
-                if fb_rc != 0 or not fb_stdout:
-                    err_text = (fb_stderr or stderr).decode("utf-8", errors="replace").strip()
+            frame_timeout = timeout_sec
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    if frames:
+                        frames.timed_out = True
+                        break
+                    raise FFmpegError(
+                        f"FFmpeg frame extraction exceeded total time budget ({total_timeout_sec}s)"
+                    )
+                frame_timeout = min(timeout_sec, max(0.05, remaining))
+
+            png_bytes = b""
+            seek_stderr = b""
+            seek_rc = 1
+            if seekable_supported:
+                try:
+                    seek_stdout, seek_stderr, seek_rc = _run_ffmpeg_on_verified_fd(
+                        fd,
+                        st,
+                        baseline_sha256,
+                        ffmpeg_bin=ffmpeg_bin,
+                        pre_input_args=["-ss", pos.ffmpeg_ss],
+                        post_input_args=post_input_args,
+                        timeout_sec=frame_timeout,
+                        verify_after=False,
+                    )
+                except FFmpegError:
+                    if frames and deadline is not None and time.monotonic() >= deadline:
+                        frames.timed_out = True
+                        break
+                    raise
+                if seek_rc == 0 and seek_stdout:
+                    png_bytes = seek_stdout
+                    used_seekable_fd = True
+                else:
+                    stderr_lower = seek_stderr.decode("utf-8", errors="replace").lower()
+                    if (
+                        "unrecognized option 'fd'" in stderr_lower
+                        or "protocol not found" in stderr_lower
+                    ):
+                        seekable_supported = False
+
+            if not png_bytes:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        if frames:
+                            frames.timed_out = True
+                            break
+                        raise FFmpegError(
+                            f"FFmpeg frame extraction exceeded total time budget ({total_timeout_sec}s)"
+                        )
+                    frame_timeout = min(timeout_sec, max(0.05, remaining))
+                cmd = [
+                    ffmpeg_bin,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    "pipe:0",
+                    "-ss",
+                    pos.ffmpeg_ss,
+                    *post_input_args,
+                ]
+                try:
+                    stdout, stderr, rc = _stream_fd_to_ffmpeg(
+                        fd=fd,
+                        expected_size=st.st_size,
+                        expected_sha256=baseline_sha256,
+                        cmd=cmd,
+                        timeout_sec=frame_timeout,
+                    )
+                except FFmpegError:
+                    if frames and deadline is not None and time.monotonic() >= deadline:
+                        frames.timed_out = True
+                        break
+                    raise
+                if rc != 0 or not stdout:
+                    err_text = (stderr or seek_stderr).decode("utf-8", errors="replace").strip()
                     raise FFmpegError(
                         f"FFmpeg frame extraction failed at {pos.ffmpeg_ss}s "
-                        f"(exit={fb_rc if fb_rc != 0 else rc}): {err_text}"
+                        f"(exit={rc if rc != 0 else seek_rc}): {err_text}"
                     )
-                png_bytes = fb_stdout
+                png_bytes = stdout
 
             frames.append(
                 normalize_image_bytes(
@@ -492,6 +611,9 @@ def extract_video_frames_ffmpeg(
                     quality=quality,
                 )
             )
+
+        if used_seekable_fd:
+            _verify_fd_integrity_after_run(fd, st, baseline_sha256)
     return frames
 
 
@@ -511,6 +633,7 @@ async def async_extract_video_frames_ffmpeg(
     fps: Fraction | None = None,
     ffmpeg_path: str | Path | None = None,
     timeout_sec: float = 60.0,
+    total_timeout_sec: float | None = None,
 ) -> list[FrameImage]:
     """Async wrapper around ``extract_video_frames_ffmpeg``."""
     return await asyncio.to_thread(
@@ -529,4 +652,5 @@ async def async_extract_video_frames_ffmpeg(
         fps=fps,
         ffmpeg_path=ffmpeg_path,
         timeout_sec=timeout_sec,
+        total_timeout_sec=total_timeout_sec,
     )

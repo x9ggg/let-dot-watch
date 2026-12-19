@@ -762,7 +762,7 @@ def test_prop_fraction_pts_exact_and_monotonic(
 
 
 def test_bilibili_videoshot_cropper_and_xhs_normalizer() -> None:
-    """Videoshot crops exact sprite cells and XHS resizes <= 1280px JPEG with <= 6 cap."""
+    """Videoshot crops exact sprite cells and XHS resizes <= 1280px JPEG with global cap."""
     # Build a 2x2 sprite sheet of distinct RGB solid tiles (160x90 each -> 320x180).
     colors = [
         (255, 0, 0),    # tile 0: red
@@ -789,11 +789,11 @@ def test_bilibili_videoshot_cropper_and_xhs_normalizer() -> None:
         img_y_size=90,
         index_sec=(0, 10, 20, 30),
     )
-    # Request 8 timestamps -> strictly capped at <= 6.
+    # Request 20 timestamps (> MAX_FRAMES_PER_CALL) -> strictly capped at MAX_FRAMES_PER_CALL (16).
     frames = crop_bilibili_videoshot_frames(
         [sheet_bytes],
         grid,
-        timestamps_ms=[0, 10_000, 20_000, 30_000, 0, 10_000, 20_000, 30_000],
+        timestamps_ms=[0, 10_000, 20_000, 30_000] * 5,
     )
     assert len(frames) == MAX_FRAMES_PER_CALL
     for frame, expected_rgb in zip(frames[:4], colors, strict=True):
@@ -807,13 +807,13 @@ def test_bilibili_videoshot_cropper_and_xhs_normalizer() -> None:
             for ch_got, ch_exp in zip(px[:3], expected_rgb, strict=True):
                 assert abs(ch_got - ch_exp) <= 15
 
-    # XHS oversized RGBA image normalizer -> RGB JPEG <= 1280px longest edge, <= 6 cap.
+    # XHS oversized RGBA image normalizer -> RGB JPEG <= 1280px longest edge, capped at MAX_FRAMES_PER_CALL.
     big = Image.new("RGBA", (2560, 1440), (30, 120, 220, 200))
     big_buf = io.BytesIO()
     big.save(big_buf, format="PNG")
     big_bytes = big_buf.getvalue()
 
-    xhs_frames = normalize_xhs_images([big_bytes] * 8)
+    xhs_frames = normalize_xhs_images([big_bytes] * (MAX_FRAMES_PER_CALL + 4))
     assert len(xhs_frames) == MAX_FRAMES_PER_CALL
     for xf in xhs_frames:
         assert xf.mime_type == "image/jpeg"
@@ -823,7 +823,7 @@ def test_bilibili_videoshot_cropper_and_xhs_normalizer() -> None:
 
 
 def test_real_ffmpeg_verified_audio_decode_and_exact_pts_frames(tmp_path: Path) -> None:
-    """End-to-end FFmpeg pipe decode + VAD + <=6 exact-PTS frame extraction on a real MP4."""
+    """End-to-end FFmpeg pipe decode + VAD + exact-PTS frame extraction on a real MP4."""
     ffmpeg_bin = find_ffmpeg()
     mp4 = tmp_path / "sample.mp4"
     subprocess.run(
@@ -859,12 +859,12 @@ def test_real_ffmpeg_verified_audio_decode_and_exact_pts_frames(tmp_path: Path) 
     assert len(chunks) >= 1
     assert 0 <= chunks[0].start_ms < chunks[0].end_ms <= dur_ms
 
-    # Even when requesting 8 timestamps, FFmpeg frame extractor strictly caps at <= 6.
+    # Even when requesting 20 timestamps, FFmpeg frame extractor strictly caps at MAX_FRAMES_PER_CALL.
     ts_list = select_even_timestamps_ms(dur_ms, count=3)
     assert len(ts_list) == 3
     frames = extract_video_frames_ffmpeg(
         mp4,
-        timestamps_ms=[100, 300, 500, 700, 900, 1100, 1300, 1500],
+        timestamps_ms=[100 + i * 90 for i in range(MAX_FRAMES_PER_CALL + 4)],
         expected_meta=meta,
     )
     assert len(frames) == MAX_FRAMES_PER_CALL

@@ -3,7 +3,7 @@
 1. ``list_recent(platform?, limit=20)``
 2. ``get_item(item_id, include_transcript=True, preview_frames=3)``
 3. ``get_transcript(item_id, start_ms?, end_ms?, offset=0, limit=100, format="json"|"markdown")``
-4. ``get_frames(item_id, timestamps_ms[]?)`` (<= 6 frames, <= 1280px JPEG ``ImageContent``)
+4. ``get_frames(item_id, timestamps_ms[]?)`` (duration-scaled 3-16 frames / up to 16 note images, <= 1280px JPEG ``ImageContent``)
 5. ``search_library(query, platform?, limit=20)``
 """
 
@@ -12,8 +12,9 @@ from __future__ import annotations
 import base64
 import io
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Annotated, Any, Final, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -22,11 +23,19 @@ from PIL import Image
 from pydantic import Field
 
 from let_dot_watch.db import Database
+from let_dot_watch.media.frames import (
+    IMAGE_FIRST_CONTENT_KINDS,
+    MAX_FRAME_RESPONSE_BYTES,
+    MAX_FRAMES_PER_CALL,
+    MAX_IMAGE_EDGE,
+    auto_frame_count,
+    item_duration_ms,
+    manual_frame_limit,
+)
 
 VALID_PLATFORMS: Final[frozenset[str]] = frozenset({"youtube", "bilibili", "xhs", "douyin"})
-MAX_FRAMES_PER_CALL: Final[int] = 6
 MAX_PREVIEW_FRAMES: Final[int] = 3
-MAX_FRAME_EDGE_PX: Final[int] = 1280
+MAX_FRAME_EDGE_PX: Final[int] = MAX_IMAGE_EDGE
 GET_ITEM_INLINE_TRANSCRIPT_BYTES: Final[int] = 16 * 1024
 
 TOOL_NAMES: Final[tuple[str, ...]] = (
@@ -47,6 +56,22 @@ class EncodedFrame:
     width: int
     height: int
     source: str = "cache"
+    image_index: int | None = None
+
+
+class FrameBatch(list[EncodedFrame]):
+    """``list[EncodedFrame]`` carrying optional truncation and gallery inventory telemetry."""
+
+    def __init__(
+        self,
+        items: Sequence[EncodedFrame] = (),
+        *,
+        truncation_reason: str | None = None,
+        total_available: int | None = None,
+    ) -> None:
+        super().__init__(items)
+        self.truncation_reason = truncation_reason
+        self.total_available = total_available
 
 
 FrameProvider = Callable[
@@ -61,6 +86,7 @@ class ToolContext:
 
     db: Database
     frame_provider: FrameProvider | None = None
+    max_frame_response_bytes: int = MAX_FRAME_RESPONSE_BYTES
 
 
 def _coerce_item_id(item_id: int | str) -> int:
@@ -99,7 +125,12 @@ def _format_ms(ms: int) -> str:
     return f"{minutes:02d}:{seconds:02d}"
 
 
-def normalize_jpeg_frame(raw_bytes: bytes, *, max_edge: int = MAX_FRAME_EDGE_PX) -> tuple[bytes, int, int]:
+def normalize_jpeg_frame(
+    raw_bytes: bytes,
+    *,
+    max_edge: int = MAX_FRAME_EDGE_PX,
+    quality: int = 85,
+) -> tuple[bytes, int, int]:
     """Ensure image bytes are JPEG with longest side <= ``max_edge`` pixels."""
     with Image.open(io.BytesIO(raw_bytes)) as img:
         rgb = img.convert("RGB")
@@ -111,8 +142,78 @@ def normalize_jpeg_frame(raw_bytes: bytes, *, max_edge: int = MAX_FRAME_EDGE_PX)
             rgb = rgb.resize(new_size, Image.Resampling.LANCZOS)
             width, height = rgb.size
         buf = io.BytesIO()
-        rgb.save(buf, format="JPEG", quality=85, optimize=True)
+        rgb.save(buf, format="JPEG", quality=quality, optimize=True)
         return buf.getvalue(), width, height
+
+
+def _select_even_indices(total: int, keep: int) -> list[int]:
+    """Select ``keep`` evenly spaced indices across ``0..total-1`` using exact rational math."""
+    if keep <= 0 or total <= 0:
+        return []
+    if keep >= total:
+        return list(range(total))
+    if keep == 1:
+        return [total // 2]
+    indices: list[int] = []
+    for i in range(keep):
+        idx = int(Fraction(i * (total - 1), keep - 1))
+        if not indices or idx != indices[-1]:
+            indices.append(idx)
+    return indices
+
+
+def _encode_frames_within_budget(
+    frames: Sequence[EncodedFrame],
+    *,
+    max_response_bytes: int,
+    is_manual: bool,
+) -> tuple[list[tuple[EncodedFrame, str, int, int]], bool]:
+    """Encode frames to Base64 JPEG within ``max_response_bytes``, recompressing before thinning."""
+    if not frames:
+        return [], False
+
+    def _encode_all(edge: int, quality: int) -> list[tuple[EncodedFrame, str, int, int]]:
+        encoded: list[tuple[EncodedFrame, str, int, int]] = []
+        for frame in frames:
+            jpeg_bytes, width, height = normalize_jpeg_frame(
+                frame.jpeg_bytes,
+                max_edge=edge,
+                quality=quality,
+            )
+            b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+            encoded.append((frame, b64, width, height))
+        return encoded
+
+    candidates = _encode_all(MAX_FRAME_EDGE_PX, 85)
+    if max_response_bytes <= 0 or sum(len(item[1]) for item in candidates) <= max_response_bytes:
+        return candidates, False
+
+    for edge, quality in ((MAX_FRAME_EDGE_PX, 70), (min(960, MAX_FRAME_EDGE_PX), 65)):
+        candidates = _encode_all(edge, quality)
+        if sum(len(item[1]) for item in candidates) <= max_response_bytes:
+            return candidates, False
+
+    if len(candidates) <= 1:
+        return candidates, False
+
+    if is_manual:
+        kept: list[tuple[EncodedFrame, str, int, int]] = []
+        used = 0
+        for item in candidates:
+            item_len = len(item[1])
+            if kept and used + item_len > max_response_bytes:
+                break
+            kept.append(item)
+            used += item_len
+        return kept, len(kept) < len(candidates)
+
+    for keep in range(len(candidates) - 1, 0, -1):
+        idxs = _select_even_indices(len(candidates), keep)
+        subset = [candidates[idx] for idx in idxs]
+        if sum(len(item[1]) for item in subset) <= max_response_bytes:
+            return subset, True
+
+    return [candidates[len(candidates) // 2]], True
 
 
 def _item_summary(row: dict[str, Any]) -> dict[str, Any]:
@@ -345,11 +446,15 @@ class LetDotWatchToolSet:
             list[int] | None,
             Field(
                 max_length=MAX_FRAMES_PER_CALL,
-                description="Up to 6 playback timestamps in milliseconds. Omit for auto-selected key frames.",
+                description=(
+                    "Optional playback timestamps in milliseconds. Allowed count scales with video "
+                    "duration (6-16 for videos; up to 16 for image notes). Omit for auto-selected "
+                    "frames (3-16 for videos based on duration; up to 16 original images for notes)."
+                ),
             ),
         ] = None,
     ) -> CallToolResult:
-        """Return up to 6 normalized <=1280px JPEG frames as MCP ImageContent."""
+        """Return duration-scaled (3-16) normalized <=1280px JPEG frames as MCP ImageContent."""
         iid = _coerce_item_id(item_id)
         if timestamps_ms is not None:
             if len(timestamps_ms) > MAX_FRAMES_PER_CALL:
@@ -364,29 +469,89 @@ class LetDotWatchToolSet:
         if self._ctx.frame_provider is None:
             raise ToolError("frame extraction provider is not configured")
 
-        frames = await self._ctx.frame_provider(row, timestamps_ms, MAX_FRAMES_PER_CALL)
+        content_kind = str(row.get("content_kind") or "video").strip().lower()
+        is_image_first = content_kind in IMAGE_FIRST_CONTENT_KINDS
+        dur_ms = item_duration_ms(row)
+        is_manual = timestamps_ms is not None
+
+        if is_image_first:
+            auto_target = MAX_FRAMES_PER_CALL
+            max_timestamps = MAX_FRAMES_PER_CALL
+        else:
+            auto_target = auto_frame_count(dur_ms)
+            max_timestamps = manual_frame_limit(dur_ms)
+
+        if timestamps_ms is not None:
+            if len(timestamps_ms) > max_timestamps:
+                raise ToolError(
+                    f"timestamps_ms accepts at most {max_timestamps} timestamps for this item "
+                    f"(global max {MAX_FRAMES_PER_CALL})"
+                )
+            request_limit = len(timestamps_ms)
+        else:
+            request_limit = auto_target
+
+        frames = await self._ctx.frame_provider(row, timestamps_ms, request_limit)
+        provider_reason = getattr(frames, "truncation_reason", None)
+        total_available = getattr(frames, "total_available", None)
+        capped_frames = list(frames[:request_limit])
+
+        encoded_items, size_truncated = _encode_frames_within_budget(
+            capped_frames,
+            max_response_bytes=self._ctx.max_frame_response_bytes,
+            is_manual=is_manual,
+        )
+
         image_blocks: list[ImageContent] = []
         frame_meta: list[dict[str, Any]] = []
-        for frame in frames[:MAX_FRAMES_PER_CALL]:
-            jpeg_bytes, width, height = normalize_jpeg_frame(frame.jpeg_bytes)
-            b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        for frame, b64, width, height in encoded_items:
             content_index = len(image_blocks) + 1
             image_blocks.append(ImageContent(type="image", data=b64, mime_type="image/jpeg"))
-            frame_meta.append(
-                {
-                    "timestamp_ms": int(frame.timestamp_ms),
-                    "width": width,
-                    "height": height,
-                    "source": frame.source,
-                    "content_index": content_index,
-                }
+            entry: dict[str, Any] = {
+                "timestamp_ms": int(frame.timestamp_ms),
+                "width": width,
+                "height": height,
+                "source": frame.source,
+                "content_index": content_index,
+            }
+            if frame.image_index is not None:
+                entry["image_index"] = int(frame.image_index)
+            frame_meta.append(entry)
+
+        if is_manual:
+            target_count = len(timestamps_ms) if timestamps_ms is not None else 0
+        elif is_image_first:
+            target_count = (
+                min(int(total_available), MAX_FRAMES_PER_CALL)
+                if isinstance(total_available, int) and total_available >= 0
+                else len(capped_frames)
             )
+        else:
+            target_count = auto_target
+
+        truncation_reason: str | None = None
+        if size_truncated:
+            truncation_reason = "response_size_limit"
+        elif isinstance(provider_reason, str) and provider_reason:
+            truncation_reason = provider_reason
+        elif len(frame_meta) < target_count:
+            truncation_reason = "insufficient_assets"
 
         payload: dict[str, Any] = {
             "item_id": iid,
+            "duration_ms": dur_ms,
+            "selection_mode": "manual" if is_manual else "auto",
+            "target_count": target_count,
+            "max_timestamps": max_timestamps,
+            "global_max_frames": MAX_FRAMES_PER_CALL,
             "count": len(frame_meta),
+            "truncated": truncation_reason is not None,
+            "truncation_reason": truncation_reason,
             "frames": frame_meta,
         }
+        if is_image_first and isinstance(total_available, int) and total_available >= 0:
+            payload["total_images"] = total_available
+
         return CallToolResult(
             content=[
                 TextContent(type="text", text=json.dumps(payload, ensure_ascii=False)),
@@ -432,10 +597,12 @@ __all__ = [
     "GET_ITEM_INLINE_TRANSCRIPT_BYTES",
     "MAX_FRAMES_PER_CALL",
     "MAX_FRAME_EDGE_PX",
+    "MAX_FRAME_RESPONSE_BYTES",
     "MAX_PREVIEW_FRAMES",
     "TOOL_NAMES",
     "VALID_PLATFORMS",
     "EncodedFrame",
+    "FrameBatch",
     "FrameProvider",
     "LetDotWatchToolSet",
     "ToolContext",
