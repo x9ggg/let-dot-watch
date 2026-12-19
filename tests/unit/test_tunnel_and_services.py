@@ -7,6 +7,8 @@ import io
 import os
 import plistlib
 import stat
+import subprocess
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -624,6 +626,32 @@ def test_windows_task_xml_and_launcher_ps1_spaces_cjk_and_zero_secrets(tmp_path:
     args_text = root.findtext("t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
     assert "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File" in args_text
     assert f'"{launcher_script}"' in args_text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Uses Windows PowerShell 5.1")
+@pytest.mark.parametrize("exit_code", [0, 23])
+def test_windows_launcher_preserves_native_exit_after_stderr(tmp_path: Path, exit_code: int) -> None:
+    # Python receives 'serve' as its script argument. Exercise the generated
+    # launcher without registering a task or starting a listener.
+    spec = ServiceSpec(data_dir=tmp_path / "中文 目录", let_dot_watch_bin=Path(sys.executable))
+    (tmp_path / "serve").write_text(
+        "import sys, pathlib\n"
+        "print('server starting', file=sys.stderr, flush=True)\n"
+        "pathlib.Path('reached').touch()\n"
+        f"sys.exit({exit_code})\n",
+        encoding="utf-8",
+    )
+    launcher = tmp_path / "server.ps1"
+    launcher.write_text(render_windows_launcher_ps1(spec, role="server"), encoding="utf-8-sig")
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(launcher)],
+        cwd=tmp_path,
+        timeout=30,
+        capture_output=True,
+    )
+    assert result.returncode == exit_code
+    assert (tmp_path / "reached").is_file()
+    assert (spec.effective_log_dir / "server.log").stat().st_size > 0
 
 
 def test_windows_task_service_manager_lifecycle_mocked_schtasks(
