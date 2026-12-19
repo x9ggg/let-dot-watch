@@ -690,7 +690,7 @@ def test_systemd_system_and_user_unit_rendering() -> None:
     assert "WantedBy=multi-user.target" in sys_server
     assert "ProtectHome=yes" in sys_tunnel
 
-    # User units have NO User=/Group=, NO ProtectHome=, WantedBy=default.target, quoted paths
+    # User units quote arguments, but single-path settings must start with a slash.
     user_opts = UnitOptions(
         let_dot_watch_bin=Path("/home/user/My Tools/let-dot-watch"),
         data_dir=Path("/home/user/.local/share/我的 let-dot-watch"),
@@ -707,12 +707,13 @@ def test_systemd_system_and_user_unit_rendering() -> None:
         assert "ProtectHome=" not in text
         assert "WantedBy=default.target" in text
         assert "CONTROL_PLANE_API_KEY=" not in text
+        assert "WorkingDirectory=/home/user/.local/share/我的 let-dot-watch" in text.splitlines()
 
     assert '"/home/user/My Tools/let-dot-watch"' in user_server
     assert 'Environment="LET_DOT_WATCH_DATA_DIR=/home/user/.local/share/我的 let-dot-watch"' in user_server
     assert (
-        'EnvironmentFile="/home/user/.local/share/我的 let-dot-watch/secrets/tunnel.env"'
-        in user_tunnel
+        "EnvironmentFile=/home/user/.local/share/我的 let-dot-watch/secrets/tunnel.env"
+        in user_tunnel.splitlines()
     )
     assert (
         '"--control-plane.api-key=file:/home/user/.local/share/我的 let-dot-watch/secrets/openai.key"'

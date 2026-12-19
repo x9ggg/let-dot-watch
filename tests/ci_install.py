@@ -67,7 +67,10 @@ def verify_install(report: dict[str, Any], platform: str, data: Path) -> None:
 def service_diagnostics(step: dict[str, Any]) -> None:
     """Show native startup failures before uninstall, never dump complete service logs."""
     data = Path(os.environ["LET_DOT_WATCH_DATA_DIR"])
-    lines = [step["detail"]]
+    print(f"Service: step elapsed {step['duration_ms']}ms, registered={bool(step.get('data'))}")
+    # InteractiveToken is the task XML logon type, not a credential value.
+    detail = step["detail"].replace("InteractiveToken", "interactive logon")
+    lines = detail.splitlines()
     if sys.platform == "linux":
         for args in (
             [
@@ -104,8 +107,12 @@ def service_diagnostics(step: dict[str, Any]) -> None:
                 capture_output=True,
                 timeout=15,
             )
-            if result.stdout.strip().isdigit():
-                print("Scheduled task result:", int(result.stdout))
+            last_result = result.stdout.decode("utf-8-sig", errors="replace").strip()
+            if last_result.isdigit():
+                print("Scheduled task result:", int(last_result))
+            else:
+                print("Scheduled task result: unavailable, query exit", result.returncode)
+                lines.extend(result.stderr.decode(errors="replace").splitlines())
         log = data / "logs" / ("server.log" if os.name == "nt" else "server.err.log")
         if log.is_file():
             raw = log.read_bytes()
@@ -118,7 +125,7 @@ def service_diagnostics(step: dict[str, Any]) -> None:
     for line in dict.fromkeys(lines):
         if re.search(r"secret|cookie|token|password|key|authorization|https://|sk-|::", line, re.I):
             continue
-        if re.search(
+        if line in detail or re.search(
             r"error|exception|failed|denied|not found|status=|state=|result=|失败|未在", line, re.I
         ):
             print("Service:", line[:300])

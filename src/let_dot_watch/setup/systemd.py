@@ -36,6 +36,12 @@ def _systemd_quote(value: str) -> str:
     return f'"{_systemd_escape(value)}"'
 
 
+def _systemd_path(value: str) -> str:
+    # WorkingDirectory and EnvironmentFile parse one path, including any spaces.
+    # Unlike ExecStart arguments, surrounding quotes become part of that path.
+    return value.replace("%", "%%")
+
+
 def _systemd_exec_join(args: Sequence[str]) -> str:
     """Format an ExecStart command line safely for systemd (handles spaces, quotes, %, CJK)."""
     parts: list[str] = []
@@ -171,7 +177,7 @@ Wants=network-online.target
 Type=simple
 Environment={_systemd_quote(f"LET_DOT_WATCH_DATA_DIR={data}")}
 Environment=PYTHONUNBUFFERED=1
-WorkingDirectory={_systemd_quote(data)}
+WorkingDirectory={_systemd_path(data)}
 ExecStart={exec_start}
 Restart=on-failure
 RestartSec=5
@@ -210,12 +216,12 @@ Wants=network-online.target {LET_DOT_WATCH_UNIT}
 [Service]
 Type=simple
 # Tunnel ID lives in 0600 tunnel.env; both API keys are read directly from 0600 files via file:.
-EnvironmentFile={_systemd_quote(env_file)}
+EnvironmentFile={_systemd_path(env_file)}
 Environment={_systemd_quote(f"MCP_SERVER_URL={mcp_url}")}
 Environment=MCP_OAUTH_DISCOVERY=disabled
 Environment={_systemd_quote(f"MCP_EXTRA_HEADERS=X-API-Key: file:{mcp_key}")}
 Environment=HEALTH_LISTEN_ADDR=127.0.0.1:{opts.tunnel_health_port}
-WorkingDirectory={_systemd_quote(data)}
+WorkingDirectory={_systemd_path(data)}
 ExecStart={exec_start}
 Restart=always
 RestartSec=10
